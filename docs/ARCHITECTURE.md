@@ -1,0 +1,137 @@
+# Architecture
+
+`media-api` is a stateless Go service that authenticates users with JWTs from an external identity provider, decides whether they may watch a video, and, if so, issues short-lived **CloudFront signed cookies** scoped to that one video's HLS directory. The service never serves video bytes. Browsers and players fetch playlists and segments directly from CloudFront, and CloudFront reads the private S3 bucket through Origin Access Control (OAC).
+
+## System context
+
+```mermaid
+flowchart LR
+    U[Viewer / HLS player] -- "1. Bearer JWT" --> API[media-api]
+    API -- "JWKS (HTTPS, cached)" --> IDP[Identity provider]
+    API -. "private key (startup)" .-> SM[(Secrets Manager / mounted PEM)]
+    API -- "2. Set-Cookie: CloudFront-*" --> U
+    U -- "3. GET /media/{id}/... + cookies" --> CF[CloudFront EZ7EU3GIH2T5M<br/>trusted key group]
+    CF -- "OAC" --> S3[(S3 media-ops-platform-dev-099989192901<br/>private)]
+```
+
+The application holds **no AWS permissions for S3**. Its only privileged inputs are the CloudFront signing private key and public key ID.
+
+## Components
+
+```mermaid
+flowchart TB
+    subgraph cmd
+        main[cmd/api<br/>entry point, signals, healthcheck]
+        devtoken[cmd/devtoken<br/>local keys and tokens only]
+    end
+    subgraph internal
+        config[config<br/>env parsing + fail-safe validation]
+        server[server<br/>wiring, routes, graceful shutdown]
+        mw[middleware<br/>request ID, logging, recover, headers,<br/>CORS, body limit, timeout, rate limit, authn]
+        handlers[handlers<br/>HTTP ↔ use cases, error mapping]
+        media[media<br/>list / get / playback use cases]
+        authz[authorization<br/>deny-by-default policy]
+        auth[auth<br/>JWT verification, JWKS]
+        cf[cloudfront<br/>policy, signer, cookies]
+        repo[repository<br/>interfaces + domain records]
+        mem[repository/memory<br/>in-memory adapter]
+        sec[security<br/>key providers, input validation]
+    end
+    resp[pkg/response<br/>JSON envelope]
+
+    main --> config & server
+    server --> mw & handlers & auth & cf & mem & sec
+    handlers --> media & resp
+    mw --> auth & resp
+    media --> authz & cf & repo
+    authz --> repo
+    mem --> repo
+    cf --> sec
+```
+
+| Package | Responsibility | Depends on |
+|---|---|---|
+| `cmd/api` | Process entry point, `SIGTERM`/`SIGINT` handling, `healthcheck` and `version` subcommands | config, server |
+| `cmd/devtoken` | Generates throwaway local keys and JWKS, mints dev tokens. Never imported by the API | devauth |
+| `internal/config` | Loads env vars, validates everything up front, enforces non-local constraints | stdlib |
+| `internal/server` | Builds the dependency graph, router and `http.Server`; graceful shutdown | all |
+| `internal/middleware` | Cross-cutting HTTP concerns | auth, response |
+| `internal/handlers` | Transport-level validation, maps service errors to status codes | media, response |
+| `internal/media` | Business use cases; HTTP-agnostic | authorization, cloudfront, repository |
+| `internal/authorization` | Owner/grant policy, playback readiness | repository |
+| `internal/auth` | Strict JWT verification (`golang-jwt/jwt/v5`), JWKS discovery and rotation (`keyfunc/v3`) | — |
+| `internal/cloudfront` | Custom-policy construction, RSA signing, CloudFront Base64, cookies | security |
+| `internal/security` | `PrivateKeyProvider` (file, Secrets Manager), PEM parsing, ID/path allow-lists | AWS SDK (Secrets Manager only) |
+| `internal/repository` | `UserRepository`, `MediaRepository`, `AccessRepository`, `Pinger` | — |
+| `internal/repository/memory` | Thread-safe in-memory adapter with dataset validation | repository |
+| `pkg/response` | Uniform success and error envelopes | — |
+
+## Request flow: playback session
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Client
+    participant MW as Middleware chain
+    participant H as Handler
+    participant S as media.Service
+    participant Z as authorization.Service
+    participant R as Repositories
+    participant I as cloudfront.Issuer
+
+    C->>MW: POST /v1/media/{id}/playback-session<br/>Authorization: Bearer JWT
+    MW->>MW: request ID · recover · log · headers · CORS · body limit · timeout
+    MW->>MW: per-IP rate limit
+    MW->>MW: verify JWT (sig, alg, iss, aud, exp, nbf, kid)
+    MW->>MW: per-subject rate limit
+    MW->>H: principal in context
+    H->>H: body must be empty or {}
+    H->>S: CreatePlaybackSession(principal, id)
+    S->>S: validate id against allow-list
+    S->>R: GetMedia(id)
+    S->>Z: Authorize(subject, media, play)
+    Z->>R: GetUser(subject), GetGrant(subject, id)
+    Z-->>S: allow (owner/shared) or deny
+    alt denied or missing
+        S-->>H: ErrNotFound (identical for both)
+        H-->>C: 404
+    else allowed
+        S->>I: Issue(id, manifestPath)
+        I->>I: resource = https://{domain}/{prefix}/{id}/*<br/>expiry = now + TTL<br/>sign policy (RSA-SHA256)
+        I-->>S: Session
+        S-->>H: Session
+        H-->>C: 201 + Set-Cookie ×4 (+ playbackUrl, expiresAt)
+    end
+```
+
+## Key design decisions
+
+1. **Standard library HTTP.** Go's `net/http` routing (method and path patterns) and `log/slog` cover the needs, so there is no web framework. Dependencies are limited to JWT parsing, JWKS caching, rate-limit token buckets and the AWS SDK for Secrets Manager. The official AWS CloudFront signer is used only in tests, as a reference implementation.
+2. **Verification only, no minting.** The API verifies JWTs. It never issues them and never accepts identity from query strings, cookies or bodies.
+3. **Local dev mode is not an auth bypass.** In `APP_ENV=local` the verifier can read a static JWKS file (`JWT_JWKS_FILE`), but the signature, algorithm, issuer, audience and expiry checks are identical to production. Config rejects the file option in every other environment, so there is no "skip auth" switch to leave on by accident.
+4. **Deny by default; a forbidden request looks like a missing one.** An unknown user, a disabled user, a missing grant, an expired grant and disabled media all lead to the same `404 media not found`. That prevents enumerating other users' media IDs. `409` is returned only when the caller *can* view the item but it is not ready to play.
+5. **The policy resource is derived on the server.** The resource is `https://{CLOUDFRONT_DOMAIN}/{prefix}/{mediaID}/*`. The media ID must match `^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`, which rules out wildcards, dots, slashes and encodings. Clients cannot supply a resource; request bodies with any fields are rejected.
+6. **Cookie path scoped per media** (`/media/{mediaID}/`). Browsers then keep separate cookie sets per video, so starting a second video does not overwrite the first one's cookies. The browser also sends the cookies only on requests under that media path.
+7. **SHA-256 signatures by default.** CloudFront supports SHA-1 (its default) and SHA-256 when the `CloudFront-Hash-Algorithm` cookie is present. SHA-256 is the default here and SHA-1 is configurable for compatibility.
+8. **Fail-fast startup and fail-closed runtime.** Invalid config or an unreadable signing key aborts startup. If the JWKS is unreachable the process still starts, but `/readyz` reports `503`, every token is rejected, and the orchestrator does not route traffic to the instance.
+9. **Business logic is independent of HTTP.** `media.Service` takes and returns domain types, and the handlers only translate. A future gRPC or queue interface could reuse the services unchanged.
+10. **No database yet.** The in-memory adapter (seed data or `APP_DATA_FILE`) is enough to develop and validate the security model. The repository interfaces match the queries a relational adapter would need (`ListAccessibleMediaIDs` is one indexed query), so adding a database means one new package and a wiring change in `server.Build`. Introducing one should be its own ADR: it brings connection management, migrations, credentials (Secrets Manager or IAM auth) and VPC networking, and none of those exist in the current environment.
+
+## Concurrency and lifecycle
+
+- `http.Server` timeouts: `ReadHeaderTimeout` 5 s, `ReadTimeout` = request timeout, `WriteTimeout` = request timeout + 5 s, `IdleTimeout` 60 s, and a 32 KiB header limit.
+- Each request context gets `APP_REQUEST_TIMEOUT_SECONDS`, and repository and JWKS calls honor it.
+- On `SIGTERM` the server stops accepting connections and drains in-flight requests for `APP_SHUTDOWN_TIMEOUT_SECONDS`. ECS and Kubernetes stop timeouts should be set slightly higher.
+- The JWKS refresh goroutine is bound to the process context and stops on shutdown.
+
+## Extension points
+
+| Need | Where |
+|---|---|
+| Database (PostgreSQL/DynamoDB) | New `internal/repository/<driver>` implementing the three interfaces; select it in `server.Build` |
+| Different key store (KMS-backed signing, Vault) | Implement `security.PrivateKeyProvider` |
+| Group- or role-based access | Extend `authorization.Service` (for example claims-based groups) |
+| Distributed rate limiting | Replace `middleware.KeyedLimiter` with a Redis-backed limiter, or rely on AWS WAF |
+| Signed URLs instead of cookies | Add an issuer variant in `internal/cloudfront` reusing `Policy` and `Signer` |
+
+See [SECURITY.md](SECURITY.md) for the threat model and [CLOUDFRONT_SIGNING.md](CLOUDFRONT_SIGNING.md) for the signing format.

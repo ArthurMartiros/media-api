@@ -1,0 +1,129 @@
+# Security
+
+Security is a primary requirement of this service. This document covers the threat model, the controls in place and the results of the security review. Residual risks are listed explicitly.
+
+## Assets
+
+| Asset | Impact if compromised |
+|---|---|
+| CloudFront signing private key | Anyone can mint cookies for **any** path on any distribution that trusts the key group |
+| Issued signed cookies | Bearer access to one video's files until expiry |
+| Media metadata | Disclosure of titles and descriptions of private videos |
+| User identity (JWT `sub`) | Impersonation |
+
+## Authentication flow
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant A as Authenticate middleware
+    participant V as JWTVerifier
+    participant K as JWKS cache (keyfunc)
+    participant I as IdP
+    C->>A: Authorization: Bearer <jwt>
+    A->>A: exactly one Authorization header, scheme Bearer, no spaces
+    A->>V: Verify(ctx, token)
+    V->>V: length ≤ 8 KiB
+    V->>V: header alg ∈ JWT_ALLOWED_ALGORITHMS (no HS*, no none)
+    V->>V: kid present
+    V->>K: key for kid
+    alt kid unknown
+        K->>I: refresh JWKS (rate-limited 1/min)
+    end
+    K-->>V: public key (alg must match JWK alg)
+    V->>V: verify signature (golang-jwt)
+    V->>V: iss, aud, exp (required), nbf, iat, leeway
+    V->>V: sub non-empty, ≤ 255 chars
+    V-->>A: Principal{sub, iss, email, scopes}
+    A->>A: context ← principal
+```
+
+Any failure returns `401` with a generic message. The specific reason is logged at INFO with the request ID; the token itself is never logged.
+
+## Authorization flow
+
+```mermaid
+flowchart TD
+    A[principal.sub, mediaID, action] --> V{mediaID matches allow-list?}
+    V -- no --> E400[400 invalid_request]
+    V -- yes --> M{media exists?}
+    M -- no --> N404[404 not_found]
+    M -- yes --> U{user exists and enabled?}
+    U -- no --> N404
+    U -- yes --> O{owner?}
+    O -- yes --> S
+    O -- no --> G{active grant?}
+    G -- no --> N404
+    G -- yes --> S{media disabled?}
+    S -- yes --> N404
+    S -- no --> P{action = play and status ≠ ready?}
+    P -- yes --> C409[409 conflict]
+    P -- no --> OK[allow]
+```
+
+Repository errors fail closed and return `500` without granting access. Listings re-check every item with the authorizer, as a second layer behind the listing query.
+
+## Threats and controls
+
+| # | Threat | Control | Evidence |
+|---|---|---|---|
+| T1 | Forged or tampered JWT | Signature check via `golang-jwt/v5`; no custom JWT cryptography | `TestVerifyRejectsInvalidTokens` (forged, tampered, stripped) |
+| T2 | Algorithm confusion (`HS256` with public key as secret, `alg=none`) | Algorithm allow-list in the parser; HS*/none rejected in config and constructor; JWK `alg` must match the token | same test: `HS256 confusion`, `alg none` |
+| T3 | Expired, replayed or not-yet-valid token | `exp` required; `nbf`/`iat` checked; ≤ 120 s leeway | `expired`, `not yet valid`, `TestLeewayAndClock` |
+| T4 | Token for another service or IdP | `iss` and `aud` enforced | `wrong issuer`, `wrong audience` |
+| T5 | IdP outage → insecure fallback | Empty key set rejects all tokens; `/readyz` → 503; no bypass | `TestJWKSUnavailableFailsClosed`, `TestReadinessFailsWhenJWKSUnavailable` |
+| T6 | JWKS flooding via random `kid`s | Unknown-kid refresh rate-limited to 1/min with a 2 s max wait; redirects not followed | keyfunc options in `auth/jwks.go` |
+| T7 | Identity spoofing via parameters | Identity only from verified `sub`; query, cookies and `X-User-ID` ignored | `TestAuthenticationMiddleware`, `TestAuthenticate` |
+| T8 | IDOR: changing `mediaID` | Authorization on every get and playback request; deny by default | `TestPlaybackSessionRejections`, `TestCreatePlaybackSession` |
+| T9 | Enumerating others' media | Forbidden and missing give the same 404 and the same message | `TestGetHidesUnauthorizedAsNotFound` |
+| T10 | Client-chosen CloudFront resource (`*`, `../`) | Resource built on the server; strict ID and manifest allow-lists; body fields rejected | `TestIssuerRejectsUnsafeMediaIDs`, body tests |
+| T11 | Over-broad policy (whole bucket or distribution) | Resource is `/{prefix}/{id}/*` with a `/` before `*` | `TestPolicyResourceCoversHLSChildrenOnly` |
+| T12 | Private key exposure | Provider abstraction; never logged or returned; `.gitignore` / `.dockerignore`; image scan; CI `git grep` for key blocks | `scripts/verify-image.sh`, CI `security` job |
+| T13 | Cookie theft (XSS, network) | `HttpOnly`, `Secure` (enforced outside local), `SameSite`, path scoped per media, short TTL, HSTS | `TestHTTPCookiesAttributes`, `TestProductionModeCookiesAndHeaders` |
+| T14 | CSRF on playback endpoint | Auth uses the `Authorization` header (never sent automatically by browsers); no cookie auth; credentialed CORS allow-list | design |
+| T15 | CORS misconfiguration | Explicit origin list; wildcard rejected at startup; exact-match echo; unknown preflight → 403 | `TestCORS`, config tests |
+| T16 | Abuse / DoS | Per-IP and per-subject token buckets (memory-bounded, fail closed); body limit; header and read timeouts | middleware tests, `TestPlaybackRateLimit` |
+| T17 | X-Forwarded-For spoofing | XFF honored only from `APP_TRUSTED_PROXIES`; right-most untrusted hop | `TestClientIP` |
+| T18 | Information leakage in errors | Static client messages; panics → generic 500; readiness hides error text | `TestRecover`, readiness test |
+| T19 | Secrets in logs | Access log records method, path, status, duration and ID only, with no headers, query or cookies; config errors name variables, not values | `TestAccessLogOmitsSensitiveData`, `TestErrorsDoNotLeakValues` |
+| T20 | Log injection via request ID | Inbound `X-Request-ID` must match `[A-Za-z0-9._-]{8,64}` | `TestRequestID` |
+| T21 | Dev mode left enabled in production | `JWT_JWKS_FILE`, `Secure=false`, `HttpOnly=false`, http origins and http JWKS all rejected unless `APP_ENV=local`; `APP_ENV` has no default; sample data refused in production | `TestLoadRejectsInvalidConfiguration` |
+| T22 | Vulnerable dependencies or toolchain | govulncheck in CI; Go ≥ 1.27.4 enforced by `go.mod`; Dependabot; pinned action SHAs and image digests | CI |
+| T23 | Container escape / privilege | distroless static, non-root 65532, no shell; compose uses `read_only`, `cap_drop: ALL`, `no-new-privileges` | `scripts/verify-image.sh` |
+
+## Security review (performed for this delivery)
+
+| Check | Result |
+|---|---|
+| `gofmt`, `go vet`, `staticcheck` v0.8.2 | clean |
+| `gosec` v2.30.0 | clean after review. 7 justified `#nosec` annotations: G304 ×3 (operator-configured file paths), G401/G505 (SHA-1 is CloudFront's protocol default, used only when configured), G704 (fixed loopback healthcheck URL), G124 (cookie flags come from config, which enforces them outside local) |
+| `govulncheck` v1.10.0 | Initially found **GO-2026-6859** (net/http `MaxBytesReader` header race, relevant because the body-limit middleware uses it) and **GO-2026-6809** (crypto/x509) in go1.27.2. Fixed by requiring **go1.27.4** in `go.mod` and the builder image. Now: no vulnerabilities |
+| Race detector | all tests pass with `-race` |
+| Image | non-root, healthcheck, no key files, no shell or tools (`scripts/verify-image.sh`) |
+| Signature interoperability | byte-identical to the official AWS SDK signer; OpenSSL verification `Verified OK` |
+
+### Findings and decisions
+
+1. **Fixed: Go standard library vulnerabilities** (see above).
+2. **Fixed during development: the timezone in `/v1/me`** used local time instead of UTC (cosmetic).
+3. **Accepted: cookies carry `Expires`/`Max-Age`.** This differs from AWS's suggestion of session cookies; the values are bounded by the policy TTL.
+4. **Open, must be verified on the real distribution: dot-segment paths.** CloudFront's `*` also matches `..`. A raw request such as `/media/vid-alice-001/../vid-bob-001/master.m3u8`, sent without client-side normalization (`curl --path-as-is`), *textually* matches Alice's policy. Whether CloudFront normalizes the URI before matching, or before forwarding to S3, was not verified in this delivery. S3 treats keys literally, so the request most likely resolves to a non-existent key. **Recommended mitigation, owned by the Terraform repo:** a CloudFront Function (viewer request) on the media behavior that returns 400 for URIs containing `/./`, `/../`, `%2e`, `%2f` or `%5c`. A test plan is in [AWS_INTEGRATION.md](AWS_INTEGRATION.md#verification-plan).
+5. **By design: signed cookies are bearer credentials.** Anyone holding them can fetch that video's files until expiry. They cannot be revoked early, so the exposure window is the TTL (default 5 minutes). Use shorter TTLs for sensitive content.
+6. **By design: `401` during an IdP outage.** It is not `503`, because the verifier cannot tell an unknown `kid` from an outage. `/readyz` signals the outage to the orchestrator.
+
+## Residual risks
+
+- Rate limiting is per process. Behind multiple replicas the effective limit is multiplied, so add AWS WAF rate-based rules at the ALB or CloudFront for a global limit.
+- Access tokens are not checked for `typ` (`at+jwt`, RFC 9068). Audience separation is relied on to keep ID tokens out. Add a `typ` check once the IdP is chosen.
+- In-memory data: changes require a restart, and there is no audit trail of grants.
+- Key rotation requires a restart. The provider is called once at startup.
+
+## Logging policy
+
+- JSON (`slog`) to stdout. Fields: `request_id`, `method`, `path`, `status`, `duration`, `bytes`. Security events add `subject`, `media_id`, `action` and `reason`.
+- Never logged: `Authorization`, `Cookie`, `Set-Cookie`, query strings, request bodies, cookie values, key material, raw config values.
+- The JWT `sub` is logged for audit. Treat logs as personal data if the IdP's subjects are personal identifiers.
+
+## Reporting vulnerabilities
+
+Report suspected vulnerabilities privately to the repository owners. Do not open public issues for them.

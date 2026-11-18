@@ -1,0 +1,54 @@
+# Local development stack.
+#
+#   make dev-keys          # once: generates throwaway keys in .local/
+#   docker compose up --build
+#   TOKEN=$(make -s token SUB=user-alice)
+#   curl -H "Authorization: Bearer $TOKEN" http://localhost:8080/v1/me
+#
+# Uses APP_ENV=local with a static development JWKS file. The CloudFront
+# key is a throwaway dev key mounted read-only as a secret; it is not in the
+# image. Real CloudFront will reject cookies signed with it (expected).
+name: media-api
+
+services:
+  api:
+    build:
+      context: .
+      dockerfile: deployments/docker/Dockerfile
+      args:
+        VERSION: local
+    image: media-api:local
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      APP_ENV: local
+      APP_PORT: "8080"
+      APP_LOG_LEVEL: debug
+      APP_ALLOWED_ORIGINS: http://localhost:3000
+      JWT_ISSUER: https://dev-idp.local/
+      JWT_AUDIENCE: media-api
+      JWT_JWKS_FILE: /run/secrets/dev_jwks
+      JWT_ALLOWED_ALGORITHMS: RS256
+      CLOUDFRONT_DOMAIN: d3afz8xjcbz2in.cloudfront.net
+      CLOUDFRONT_PUBLIC_KEY_ID: ${CLOUDFRONT_PUBLIC_KEY_ID:-KDEVPLACEHOLDER}
+      CLOUDFRONT_PRIVATE_KEY_SOURCE: file
+      CLOUDFRONT_PRIVATE_KEY_PATH: /run/secrets/cloudfront_private_key
+      # Plain-HTTP localhost: Secure cookies would not be stored by curl.
+      CLOUDFRONT_COOKIE_SECURE: "false"
+      CLOUDFRONT_COOKIE_SAME_SITE: Lax
+      CLOUDFRONT_POLICY_TTL_SECONDS: "300"
+    secrets:
+      - cloudfront_private_key
+      - dev_jwks
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
+secrets:
+  cloudfront_private_key:
+    # Override with CLOUDFRONT_PRIVATE_KEY_FILE to test with another key.
+    file: ${CLOUDFRONT_PRIVATE_KEY_FILE:-./.local/cloudfront-dev-private.pem}
+  dev_jwks:
+    file: ./.local/jwks.json

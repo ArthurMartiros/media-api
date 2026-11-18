@@ -1,0 +1,26 @@
+# Key material and secrets: never commit.
+*.pem
+*.key
+*.p12
+*.pfx
+*.der
+.env
+.env.*
+!.env.example
+
+# Local development artefacts (dev keys, JWKS, data files).
+.local/
+
+# Build and test output.
+/bin/
+/dist/
+coverage.out
+coverage.html
+*.test
+*.prof
+
+# Editors / OS.
+.idea/
+.vscode/
+*.swp
+.DS_Store

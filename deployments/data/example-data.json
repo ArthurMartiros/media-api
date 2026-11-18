@@ -1,0 +1,21 @@
+{
+  "users": [
+    { "id": "REPLACE-WITH-IDP-SUBJECT-1", "email": "owner@example.com", "displayName": "Media Owner", "disabled": false },
+    { "id": "REPLACE-WITH-IDP-SUBJECT-2", "email": "viewer@example.com", "displayName": "Viewer", "disabled": false }
+  ],
+  "media": [
+    {
+      "id": "vid-demo-001",
+      "ownerId": "REPLACE-WITH-IDP-SUBJECT-1",
+      "title": "Demo video",
+      "description": "HLS files live at s3://media-ops-platform-dev-099989192901/media/vid-demo-001/",
+      "durationSeconds": 120,
+      "status": "ready",
+      "manifestPath": "master.m3u8",
+      "createdAt": "2026-11-01T00:00:00Z"
+    }
+  ],
+  "grants": [
+    { "userId": "REPLACE-WITH-IDP-SUBJECT-2", "mediaId": "vid-demo-001", "expiresAt": "2027-01-01T00:00:00Z" }
+  ]
+}

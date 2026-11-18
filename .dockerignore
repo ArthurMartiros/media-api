@@ -1,0 +1,19 @@
+# Allow-list: only what the build needs enters the build context.
+*
+!go.mod
+!go.sum
+!cmd/api/**
+!internal/**
+!pkg/**
+
+# Defense in depth: never send key material or local data, even if it is
+# placed inside an allowed directory by mistake.
+**/*.pem
+**/*.key
+**/*.p12
+**/*.pfx
+**/.env
+**/.env.*
+**/*_test.go
+internal/testutil/**
+internal/devauth/**

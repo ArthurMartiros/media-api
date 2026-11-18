@@ -1,0 +1,129 @@
+# Reusable quality and security gate, called by pr.yml and main.yml.
+name: checks
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  GOVULNCHECK_VERSION: v1.10.0
+  GOSEC_VERSION: v2.30.0
+  STATICCHECK_VERSION: v0.8.2
+  COVERAGE_THRESHOLD: "80"
+
+jobs:
+  lint:
+    name: Format, vet, staticcheck
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: gofmt
+        run: |
+          out="$(gofmt -l .)"
+          if [[ -n "$out" ]]; then echo "::error::unformatted files:"; echo "$out"; exit 1; fi
+      - name: go mod tidy check
+        run: |
+          go mod tidy
+          git diff --exit-code -- go.mod go.sum
+      - name: go vet
+        run: go vet ./...
+      - name: staticcheck
+        run: go run "honnef.co/go/tools/cmd/staticcheck@${STATICCHECK_VERSION}" ./...
+
+  test:
+    name: Tests (race + coverage)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Unit and integration tests with race detector
+        run: >-
+          go test -race -count=1 -covermode=atomic
+          -coverpkg=./internal/...,./pkg/...
+          -coverprofile=coverage.out ./...
+      - name: Coverage gate (critical packages)
+        run: |
+          {
+            echo '### Coverage'
+            echo '```'
+            scripts/coverage.sh coverage.out "${COVERAGE_THRESHOLD}"
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          exit "${PIPESTATUS[0]}"
+      - name: HTML coverage report
+        if: always()
+        run: go tool cover -html=coverage.out -o coverage.html
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: coverage
+          path: |
+            coverage.out
+            coverage.html
+          retention-days: 14
+
+  security:
+    name: Vulnerability and static security analysis
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: govulncheck (dependencies and standard library)
+        run: go run "golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK_VERSION}" ./...
+      - name: gosec
+        run: go run "github.com/securego/gosec/v2/cmd/gosec@${GOSEC_VERSION}" -quiet -exclude-dir=tests ./...
+      - name: No key material tracked in Git
+        run: |
+          if git ls-files | grep -Ei '\.(pem|key|p12|pfx)$|(^|/)\.env$'; then
+            echo "::error::key material or .env committed"; exit 1
+          fi
+          if git grep -nE -- '-----BEGIN ([A-Z ]+ )?PRIVATE KEY-----' -- ':!*_test.go' ':!docs/**'; then
+            echo "::error::private key block found in repository"; exit 1
+          fi
+
+  docker:
+    name: Docker build validation
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build image (not pushed)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: deployments/docker/Dockerfile
+          push: false
+          load: true
+          tags: media-api:ci
+          build-args: VERSION=${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Verify image security properties
+        run: scripts/verify-image.sh media-api:ci
+      - name: Smoke test (binary starts, rejects missing config)
+        run: |
+          docker run --rm media-api:ci version
+          if docker run --rm media-api:ci; then
+            echo "::error::container started without required configuration"; exit 1
+          fi

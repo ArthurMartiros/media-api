@@ -1,0 +1,114 @@
+# Configuration
+
+All configuration comes from environment variables, which are validated together at startup. Any error aborts startup with a list of every problem. Messages name the variables but never echo their values. [`.env.example`](../.env.example) contains placeholders only.
+
+**Environment tiers.** `APP_ENV` has no default. `local` is the only value that relaxes checks; `dev` (the existing AWS environment), `staging` and `production` all enforce production-grade settings.
+
+## Application
+
+| Variable | Default | Rules |
+|---|---|---|
+| `APP_ENV` | **required** | `local`, `dev`, `staging` or `production` |
+| `APP_PORT` | `8080` | 1–65535 |
+| `APP_LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error` |
+| `APP_ALLOWED_ORIGINS` | empty (no CORS) | Comma-separated `scheme://host[:port]`. No wildcards, paths or credentials. `https` required outside local |
+| `APP_TRUSTED_PROXIES` | empty | CIDRs or IPs of load balancers whose `X-Forwarded-For` is trusted (e.g. the VPC CIDR `10.20.0.0/16` behind an ALB) |
+| `APP_DATA_FILE` | empty (built-in sample data) | JSON dataset for the in-memory repository ([example](../deployments/data/example-data.json)). **Required in `production`** |
+| `APP_MAX_BODY_BYTES` | `16384` | 1024–1048576 |
+| `APP_REQUEST_TIMEOUT_SECONDS` | `15` | 1–120 |
+| `APP_READ_HEADER_TIMEOUT_SECONDS` | `5` | 1–60 |
+| `APP_SHUTDOWN_TIMEOUT_SECONDS` | `20` | 1–300. Keep below the orchestrator's stop timeout |
+
+## JWT
+
+| Variable | Default | Rules |
+|---|---|---|
+| `JWT_ISSUER` | **required** | Exact `iss` value |
+| `JWT_AUDIENCE` | **required** | Must appear in `aud` |
+| `JWT_JWKS_URL` | **required** (unless `JWT_JWKS_FILE`) | `https://` URL. `http://` allowed only in local mode and only for loopback hosts, `*.localhost` or `host.docker.internal` |
+| `JWT_JWKS_FILE` | empty | **Local only.** Static JWKS file; rejected for every other `APP_ENV`. Mutually exclusive with `JWT_JWKS_URL` |
+| `JWT_ALLOWED_ALGORITHMS` | `RS256` | Subset of `RS256 RS384 RS512 PS256 PS384 PS512 ES256 ES384 ES512 EdDSA`. HS* and `none` are rejected |
+| `JWT_LEEWAY_SECONDS` | `30` | 0–120 |
+| `JWT_JWKS_REFRESH_INTERVAL_SECONDS` | `3600` | 60–86400 (plus rate-limited refresh on unknown `kid`) |
+| `JWT_REQUIRE_KID` | `true` | Require a `kid` header |
+
+Examples of `JWT_JWKS_URL`:
+- Amazon Cognito: `https://cognito-idp.eu-central-1.amazonaws.com/<user-pool-id>/.well-known/jwks.json` (issuer `https://cognito-idp.eu-central-1.amazonaws.com/<user-pool-id>`; for Cognito access tokens the audience is in `client_id`, not `aud`. Use ID tokens or a resource server that sets `aud`).
+- Auth0: `https://<tenant>.auth0.com/.well-known/jwks.json`.
+- Keycloak: `https://<host>/realms/<realm>/protocol/openid-connect/certs`.
+
+## CloudFront
+
+| Variable | Default | Rules |
+|---|---|---|
+| `CLOUDFRONT_DOMAIN` | **required** | Bare hostname, e.g. `d3afz8xjcbz2in.cloudfront.net` or `media.example.com` |
+| `CLOUDFRONT_PUBLIC_KEY_ID` | **required** | CloudFront **public key ID** (`[A-Z0-9]{8,64}`, e.g. `K2JCJMDEHXQW5F`). UUIDs (key group IDs) are rejected |
+| `CLOUDFRONT_PRIVATE_KEY_SOURCE` | `file` | `file` or `secretsmanager` |
+| `CLOUDFRONT_PRIVATE_KEY_PATH` | required for `file` | Path to a PEM (PKCS#1 or PKCS#8, RSA ≥ 2048) |
+| `CLOUDFRONT_MEDIA_PATH_PREFIX` | `media` | Lowercase path segments; S3 key prefix |
+| `CLOUDFRONT_HASH_ALGORITHM` | `SHA256` | `SHA256` (adds `CloudFront-Hash-Algorithm` cookie) or `SHA1` |
+| `CLOUDFRONT_COOKIE_DOMAIN` | empty (host-only) | Hostname that `CLOUDFRONT_DOMAIN` must be equal to or under. `cloudfront.net` rejected |
+| `CLOUDFRONT_COOKIE_PATH` | `/{prefix}/{mediaID}/` | Must cover `/{prefix}/{mediaID}/`. `{mediaID}` is substituted |
+| `CLOUDFRONT_COOKIE_SECURE` | `true` | Must be `true` outside local |
+| `CLOUDFRONT_COOKIE_HTTP_ONLY` | `true` | Must be `true` outside local |
+| `CLOUDFRONT_COOKIE_SAME_SITE` | `Lax` | `Lax`, `Strict`, `None` (`None` requires `Secure`) |
+| `CLOUDFRONT_POLICY_TTL_SECONDS` | `300` | 60–43200 |
+
+## AWS
+
+| Variable | Default | Rules |
+|---|---|---|
+| `AWS_REGION` | empty | Valid region name; required for `secretsmanager` (`eu-central-1`) |
+| `AWS_SECRET_NAME` | empty | Secret name or ARN holding the PEM; required for `secretsmanager` |
+
+AWS credentials come from the standard SDK chain (ECS task role, IRSA/EKS Pod Identity, or the environment). **No AWS credentials are read from application config, and unit tests need none.**
+
+## Rate limiting
+
+| Variable | Default |
+|---|---|
+| `RATE_LIMIT_PLAYBACK_PER_MINUTE` | `30` |
+| `RATE_LIMIT_PLAYBACK_BURST` | `10` |
+| `RATE_LIMIT_IP_PER_SECOND` | `20` |
+| `RATE_LIMIT_IP_BURST` | `40` |
+
+## Profiles
+
+**Local (docker compose / `make run`).**
+
+```bash
+APP_ENV=local
+JWT_ISSUER=https://dev-idp.local/
+JWT_AUDIENCE=media-api
+JWT_JWKS_FILE=.local/jwks.json
+CLOUDFRONT_DOMAIN=d3afz8xjcbz2in.cloudfront.net
+CLOUDFRONT_PUBLIC_KEY_ID=KDEVPLACEHOLDER
+CLOUDFRONT_PRIVATE_KEY_PATH=.local/cloudfront-dev-private.pem
+CLOUDFRONT_COOKIE_SECURE=false        # plain-http localhost
+```
+
+**AWS `dev` (future ECS deployment, default CloudFront domain).**
+
+```bash
+APP_ENV=dev
+APP_TRUSTED_PROXIES=10.20.0.0/16
+APP_ALLOWED_ORIGINS=https://<player-origin>
+JWT_ISSUER=<issuer>  JWT_AUDIENCE=<audience>  JWT_JWKS_URL=https://<idp>/.well-known/jwks.json
+CLOUDFRONT_DOMAIN=d3afz8xjcbz2in.cloudfront.net
+CLOUDFRONT_PUBLIC_KEY_ID=<public key ID from Terraform output>
+CLOUDFRONT_PRIVATE_KEY_SOURCE=secretsmanager
+AWS_REGION=eu-central-1
+AWS_SECRET_NAME=<secret name from Terraform output>
+```
+
+With the default CloudFront domain, browsers will not send cookies issued by the API host to CloudFront (see [CLOUDFRONT_SIGNING.md](CLOUDFRONT_SIGNING.md#domain-constraint)). Use curl-based testing or move to custom domains:
+
+**Production with custom domains.**
+
+```bash
+APP_ENV=production
+APP_DATA_FILE=/etc/media-api/data.json
+APP_ALLOWED_ORIGINS=https://app.example.com
+CLOUDFRONT_DOMAIN=media.example.com
+CLOUDFRONT_COOKIE_DOMAIN=example.com
+```
