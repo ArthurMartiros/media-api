@@ -6,6 +6,15 @@ VERSION  ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev
 SUB      ?= user-alice
 COVERAGE ?= 80
 
+# Disposable PostgreSQL for integration tests: trust auth, bound to
+# 127.0.0.1, data on tmpfs, container removed when stopped. Never point
+# tests at a real database.
+POSTGRES_IMAGE    ?= postgres:18-alpine@sha256:0115267ab5a509022df9319c77be365cef335adb71556c75f60f5360ee247e71
+TEST_DB_NAME      ?= media-api-test-db
+TEST_DB_PORT      ?= 55432
+TEST_DATABASE_URL ?= postgres://postgres@127.0.0.1:$(TEST_DB_PORT)/media_api_test?sslmode=disable
+COMPOSE_PG        := docker compose -f docker-compose.yaml -f docker-compose.postgres.yaml
+
 GOVULNCHECK_VERSION ?= v1.10.0
 GOSEC_VERSION       ?= v2.30.0
 STATICCHECK_VERSION ?= v0.8.2
@@ -33,6 +42,28 @@ test: ## Unit and integration tests
 .PHONY: race
 race: ## Tests with the race detector
 	go test -race -count=1 ./...
+
+.PHONY: test-db-up
+test-db-up: ## Start a disposable PostgreSQL for integration tests
+	@if ! docker container inspect $(TEST_DB_NAME) >/dev/null 2>&1; then \
+	  docker run -d --rm --name $(TEST_DB_NAME) -p 127.0.0.1:$(TEST_DB_PORT):5432 \
+	    -e POSTGRES_HOST_AUTH_METHOD=trust -e POSTGRES_DB=media_api_test \
+	    --tmpfs /var/lib/postgresql $(POSTGRES_IMAGE) >/dev/null; fi
+	@for i in $$(seq 1 60); do \
+	  docker exec $(TEST_DB_NAME) pg_isready -q -U postgres -d media_api_test -h 127.0.0.1 && exit 0; sleep 1; done; \
+	  echo "test database did not become ready"; exit 1
+
+.PHONY: test-db-down
+test-db-down: ## Stop the disposable test PostgreSQL (its container and data are discarded)
+	-docker stop $(TEST_DB_NAME) >/dev/null 2>&1
+
+.PHONY: test-postgres
+test-postgres: test-db-up ## PostgreSQL integration tests (starts a disposable DB)
+	MEDIA_API_TEST_DATABASE_URL='$(TEST_DATABASE_URL)' go test -race -count=1 ./internal/repository/... ./cmd/... ./tests/...
+
+.PHONY: cover-postgres
+cover-postgres: test-db-up ## Coverage gate including the postgres adapter
+	MEDIA_API_TEST_DATABASE_URL='$(TEST_DATABASE_URL)' $(MAKE) cover
 
 .PHONY: cover
 cover: ## Coverage report with threshold on critical packages
@@ -79,8 +110,32 @@ docker-verify: docker-build ## Assert the image runs as non-root and contains no
 	scripts/verify-image.sh $(IMAGE)
 
 .PHONY: up
-up: ## docker compose up (requires make dev-keys)
+up: ## docker compose up with in-memory storage (requires make dev-keys)
 	docker compose up --build
+
+.PHONY: db-env
+db-env: ## Generate local PostgreSQL credentials in .local/ (git-ignored)
+	scripts/dev-db-env.sh .local
+
+.PHONY: up-postgres
+up-postgres: db-env ## docker compose up with PostgreSQL (migrates, then starts the API)
+	$(COMPOSE_PG) up --build
+
+.PHONY: db-migrate
+db-migrate: db-env ## Apply migrations to the local compose PostgreSQL
+	$(COMPOSE_PG) run --rm --build migrate migrate up
+
+.PHONY: db-seed
+db-seed: db-env ## Load the sample dataset into the local compose PostgreSQL (opt-in)
+	$(COMPOSE_PG) run --rm migrate migrate seed-dev
+
+.PHONY: db-status
+db-status: db-env ## Show migration status of the local compose PostgreSQL
+	$(COMPOSE_PG) run --rm migrate migrate status
+
+.PHONY: down
+down: ## Stop compose services (keeps the PostgreSQL data volume)
+	-$(COMPOSE_PG) down
 
 .PHONY: clean
 clean: ## Remove build artefacts

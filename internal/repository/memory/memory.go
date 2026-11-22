@@ -101,21 +101,38 @@ func New(ds Dataset) (*Store, error) {
 	return s, nil
 }
 
-// LoadFile reads a Dataset from a JSON file.
+// LoadFile reads a Dataset from a JSON file and builds a Store.
 func LoadFile(path string) (*Store, error) {
+	ds, err := ReadDatasetFile(path)
+	if err != nil {
+		return nil, err
+	}
+	return New(ds)
+}
+
+// ReadDatasetFile decodes a Dataset from a JSON file without validating it;
+// pass the result to New (or Validate) before use.
+func ReadDatasetFile(path string) (Dataset, error) {
 	// #nosec G304 -- operator configuration, not request input.
 	f, err := os.Open(filepath.Clean(path))
 	if err != nil {
-		return nil, fmt.Errorf("open data file: %w", err)
+		return Dataset{}, fmt.Errorf("open data file: %w", err)
 	}
 	defer f.Close()
 	dec := json.NewDecoder(io.LimitReader(f, 16<<20))
 	dec.DisallowUnknownFields()
 	var ds Dataset
 	if err := dec.Decode(&ds); err != nil {
-		return nil, fmt.Errorf("decode data file: %w", err)
+		return Dataset{}, fmt.Errorf("decode data file: %w", err)
 	}
-	return New(ds)
+	return ds, nil
+}
+
+// Validate applies the same integrity rules as New (valid IDs, manifest
+// paths and statuses; known owners and grant targets; no duplicates).
+func (ds Dataset) Validate() error {
+	_, err := New(ds)
+	return err
 }
 
 // GetUser implements repository.UserRepository.

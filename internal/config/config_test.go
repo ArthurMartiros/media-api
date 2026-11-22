@@ -14,6 +14,7 @@ import (
 // prodEnv is a complete, valid non-local configuration.
 var prodEnv = map[string]string{
 	"APP_ENV":                     "production",
+	"APP_STORAGE_DRIVER":          "memory",
 	"APP_DATA_FILE":               "/etc/media-api/data.json",
 	"APP_ALLOWED_ORIGINS":         "https://app.example.com, https://admin.example.com",
 	"JWT_ISSUER":                  "https://idp.example.com/",

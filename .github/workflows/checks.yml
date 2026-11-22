@@ -39,9 +39,27 @@ jobs:
         run: go run "honnef.co/go/tools/cmd/staticcheck@${STATICCHECK_VERSION}" ./...
 
   test:
-    name: Tests (race + coverage)
+    name: Tests (race + coverage, PostgreSQL integration)
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    services:
+      # Disposable test database: lives only for this job, reachable only
+      # from the runner, no credentials. Tests create and drop an isolated
+      # schema each and refuse databases whose name does not end in _test.
+      postgres:
+        image: postgres:18-alpine@sha256:0115267ab5a509022df9319c77be365cef335adb71556c75f60f5360ee247e71
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+          POSTGRES_DB: media_api_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d media_api_test"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 30
+    env:
+      MEDIA_API_TEST_DATABASE_URL: postgres://postgres@localhost:5432/media_api_test?sslmode=disable
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -126,4 +144,8 @@ jobs:
           docker run --rm media-api:ci version
           if docker run --rm media-api:ci; then
             echo "::error::container started without required configuration"; exit 1
+          fi
+          docker run --rm media-api:ci migrate help | grep -q 'migrate up'
+          if docker run --rm -e APP_ENV=production media-api:ci migrate up; then
+            echo "::error::migrate ran without DATABASE_URL"; exit 1
           fi

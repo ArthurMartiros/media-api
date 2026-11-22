@@ -82,6 +82,17 @@ PUBLIC_KEY=.local/cloudfront-dev-public.pem scripts/playback-check.sh
 
 Use your own dataset with `APP_DATA_FILE=deployments/data/example-data.json` (replace the subjects with real IdP `sub` values).
 
+### PostgreSQL instead of in-memory data
+
+```bash
+make up-postgres   # postgres (127.0.0.1:5433) → migrate up → api, credentials in .local/*.env
+make db-seed       # load the sample dataset above (explicit, local/dev only)
+make db-status     # migration status
+make down          # stop (data volume kept)
+```
+
+Inspect the data with `psql "$(sed -n 's/^DATABASE_URL=//p' .local/database-host.env)"`. To run the API from source against it, source `.local/database-host.env` and set `APP_STORAGE_DRIVER=postgres`. Details: [README › PostgreSQL storage](../README.md#postgresql-storage).
+
 ### Testing against the real CloudFront distribution
 
 To check that real cookies work, run the API **locally** with the real key mounted from a secure location *outside* the repository. Take the public key ID from the Terraform outputs:
@@ -103,7 +114,12 @@ make race        # with race detector
 make cover       # coverage + 80% gate on critical packages
 make lint vuln sec
 make check       # everything CI runs except Docker
+make test-postgres   # PostgreSQL adapter, migrate command and end-to-end driver tests
+make cover-postgres  # coverage gate including internal/repository/postgres
+make test-db-down
 ```
+
+- PostgreSQL tests run only when `MEDIA_API_TEST_DATABASE_URL` is set; `make test-postgres` starts a disposable PostgreSQL 18 container (trust auth on `127.0.0.1:55432`, data on tmpfs). Each test uses its own schema, and databases not named `*_test` are refused.
 
 - Test keys are generated **at runtime** by `internal/testutil` (fresh RSA-2048 per run). No key files are committed.
 - Integration tests (`tests/`) start the fully wired application with a real HTTP JWKS server (`httptest`) and a PEM file in a temp dir. They need no network or AWS access.

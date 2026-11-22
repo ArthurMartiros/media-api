@@ -83,3 +83,12 @@ type AccessRepository interface {
 type Pinger interface {
 	Ping(ctx context.Context) error
 }
+
+// Store is the complete set of persistence contracts the application is
+// wired with. Both the memory and the postgres adapters implement it.
+type Store interface {
+	UserRepository
+	MediaRepository
+	AccessRepository
+	Pinger
+}

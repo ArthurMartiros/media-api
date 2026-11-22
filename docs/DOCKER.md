@@ -7,10 +7,10 @@
 | Stage | Base (pinned by digest) | Contents |
 |---|---|---|
 | build | `golang:1.27.4-alpine` | `go mod download && go mod verify`, static `CGO_ENABLED=0` build of `./cmd/api` only |
-| runtime | `gcr.io/distroless/static-debian13:nonroot` | `/usr/local/bin/media-api` and CA certificates; nothing else |
+| runtime | `gcr.io/distroless/static-debian13:nonroot` | `/usr/local/bin/media-api` (including the embedded SQL migrations) and CA certificates; nothing else |
 
 Properties:
-- **Small:** about 21 MiB.
+- **Small:** about 26 MiB (about 21 MiB before the PostgreSQL driver was added).
 - **Non-root:** runs as `USER 65532:65532`.
 - **Minimal:** no shell, package manager, Go toolchain, `curl`, `devtoken` or test helpers.
 - **No secrets:** `.dockerignore` allow-lists `go.mod`, `go.sum`, `cmd/api`, `internal`, `pkg`, and excludes `*.pem`, `*.key`, `.env*`, tests and dev helpers.
@@ -60,7 +60,7 @@ The container user is UID 65532. A bind-mounted key must be readable by that UID
 [`docker-compose.yaml`](../docker-compose.yaml) runs the production image locally:
 - dev JWKS and CloudFront key provided through Compose `secrets` (read-only under `/run/secrets/`);
 - `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges`;
-- bound to `127.0.0.1:8080`.
+- bound to `127.0.0.1:8080` (override the host port with `API_PORT=18080` if 8080 is taken).
 
 ```bash
 make dev-keys
@@ -71,10 +71,23 @@ docker compose down
 
 Verified during this delivery: the container became healthy, issued cookies with the mounted key, and exited with code 0 after `SIGTERM`, logging `shutdown signal received` and then `server stopped`.
 
+## PostgreSQL and migrations
+
+The same image runs migrations through a subcommand, so no second image or migration tool is needed:
+
+```bash
+docker run --rm -e APP_ENV=production -e DATABASE_URL="$DATABASE_URL" media-api:local migrate up
+```
+
+The image contains no database credentials; `DATABASE_URL` is injected at runtime. Locally, `make up-postgres` layers [`docker-compose.postgres.yaml`](../docker-compose.postgres.yaml) over the base file:
+- a PostgreSQL 18 container (digest-pinned), with credentials generated into git-ignored `.local/*.env` and published only on `127.0.0.1:5433`;
+- a one-shot `migrate` service;
+- the API with `APP_STORAGE_DRIVER=postgres`, started after migrations complete.
+
 ## Health probes for orchestrators
 
 | Probe | Endpoint | Notes |
 |---|---|---|
 | Liveness | `GET /healthz` | Process only |
-| Readiness | `GET /readyz` | 503 until JWKS keys are loaded; use for ALB target-group health checks |
+| Readiness | `GET /readyz` | 503 until JWKS keys are loaded, and while the database is unreachable; use for ALB target-group health checks |
 | Container | `media-api healthcheck` | Docker `HEALTHCHECK` / ECS container health check |

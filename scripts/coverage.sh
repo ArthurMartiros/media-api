@@ -22,6 +22,15 @@ critical=(
   internal/security
 )
 
+# The PostgreSQL adapter is only exercised against a real test database. CI
+# always provides one (see .github/workflows/checks.yml); locally use
+# `make cover-postgres`.
+if [[ -n "${MEDIA_API_TEST_DATABASE_URL:-}" ]]; then
+  critical+=(internal/repository/postgres)
+else
+  echo "note: MEDIA_API_TEST_DATABASE_URL not set; internal/repository/postgres is not gated (run make cover-postgres)"
+fi
+
 # A block may appear once per test binary with -coverpkg; count it as
 # covered if any binary executed it.
 report="$(awk -v mod="$module/" 'NR > 1 {

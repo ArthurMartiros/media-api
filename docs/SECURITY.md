@@ -87,9 +87,14 @@ Repository errors fail closed and return `500` without granting access. Listings
 | T18 | Information leakage in errors | Static client messages; panics → generic 500; readiness hides error text | `TestRecover`, readiness test |
 | T19 | Secrets in logs | Access log records method, path, status, duration and ID only, with no headers, query or cookies; config errors name variables, not values | `TestAccessLogOmitsSensitiveData`, `TestErrorsDoNotLeakValues` |
 | T20 | Log injection via request ID | Inbound `X-Request-ID` must match `[A-Za-z0-9._-]{8,64}` | `TestRequestID` |
-| T21 | Dev mode left enabled in production | `JWT_JWKS_FILE`, `Secure=false`, `HttpOnly=false`, http origins and http JWKS all rejected unless `APP_ENV=local`; `APP_ENV` has no default; sample data refused in production | `TestLoadRejectsInvalidConfiguration` |
+| T21 | Dev mode left enabled in production | `JWT_JWKS_FILE`, `Secure=false`, `HttpOnly=false`, http origins and http JWKS all rejected unless `APP_ENV=local`; `APP_ENV` has no default; sample data refused in production; storage driver must be explicit in staging and production | `TestLoadRejectsInvalidConfiguration` |
 | T22 | Vulnerable dependencies or toolchain | govulncheck in CI; Go ≥ 1.27.4 enforced by `go.mod`; Dependabot; pinned action SHAs and image digests | CI |
 | T23 | Container escape / privilege | distroless static, non-root 65532, no shell; compose uses `read_only`, `cap_drop: ALL`, `no-new-privileges` | `scripts/verify-image.sh` |
+| T24 | Database credential leakage | `DATABASE_URL` is a `config.Secret` (prints `[REDACTED]` via fmt, slog and JSON); URL parse errors are replaced with generic messages; never logged; injected at runtime, never in the image; local credentials are random and git-ignored; CI uses a credential-less, job-scoped container | `TestSecretIsRedacted`, `TestStorageRejectsInvalidConfiguration`, `TestOpenRejectsInvalidURLWithoutLeakingIt`, `TestPostgresStartupFailsWhenUnreachable` |
+| T25 | SQL injection | Constant SQL with positional parameters only; no string-built queries in the adapter | gosec; code review |
+| T26 | Plaintext or downgraded DB transport | `sslmode` must be `require`/`verify-ca`/`verify-full` unless `APP_ENV=local` | `TestStorageRejectsInvalidConfiguration` |
+| T27 | Untrusted rows reaching CloudFront policies | Schema CHECK constraints mirror the media-ID and manifest-path allow-lists, and the adapter re-validates every media row it reads | `TestSchemaConstraints`, `TestGetMediaRefusesRowsFailingValidation` |
+| T28 | Sample data or schema drift in production | Staging and production must choose `APP_STORAGE_DRIVER` explicitly; `migrate seed-dev` is refused outside `local`/`dev` before connecting; the API refuses to start on a pending, modified or unknown migration | `TestSeedDevRefusedOutsideDevelopment`, `TestMigrateDetectsTampering`, `TestPostgresStartupRequiresMigrations` |
 
 ## Security review (performed for this delivery)
 
@@ -115,7 +120,9 @@ Repository errors fail closed and return `500` without granting access. Listings
 
 - Rate limiting is per process. Behind multiple replicas the effective limit is multiplied, so add AWS WAF rate-based rules at the ALB or CloudFront for a global limit.
 - Access tokens are not checked for `typ` (`at+jwt`, RFC 9068). Audience separation is relied on to keep ID tokens out. Add a `typ` check once the IdP is chosen.
-- In-memory data: changes require a restart, and there is no audit trail of grants.
+- Grants have no audit trail and no management API yet. Rows in PostgreSQL are written by SQL or by the opt-in dev seed. With the memory driver, changes require a restart.
+- Repository errors such as a database outage return a generic `500`, never a grant, while `/readyz` turns 503. Mapping outages to `503` for clients would be a handler change and was deliberately left out of the persistence work.
+- Database credentials are static in `DATABASE_URL`. Rotation means updating the secret and rolling pods; `DATABASE_CONN_MAX_LIFETIME_SECONDS` bounds how long old connections live. RDS IAM authentication is not implemented.
 - Key rotation requires a restart. The provider is called once at startup.
 
 ## Logging policy

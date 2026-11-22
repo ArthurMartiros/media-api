@@ -65,11 +65,17 @@ func newApp(t *testing.T, env map[string]string, ov server.Overrides) *app {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	h, err := server.Build(ctx, cfg, slog.New(slog.NewTextHandler(io.Discard, nil)), ov)
+	application, err := server.Build(ctx, cfg, slog.New(slog.NewTextHandler(io.Discard, nil)), ov)
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := httptest.NewServer(h)
+	srv := httptest.NewServer(application.Handler)
+	// Cleanups run in reverse: the server drains before resources close.
+	t.Cleanup(func() {
+		if err := application.Close(); err != nil {
+			t.Errorf("close app: %v", err)
+		}
+	})
 	t.Cleanup(srv.Close)
 	return &app{Server: srv, jwks: jwks, cfg: cfg}
 }
@@ -431,6 +437,7 @@ func TestProductionModeCookiesAndHeaders(t *testing.T) {
 	}
 	a := newApp(t, map[string]string{
 		"APP_ENV":                  "production",
+		"APP_STORAGE_DRIVER":       "memory",
 		"APP_DATA_FILE":            dataFile,
 		"JWT_JWKS_URL":             "https://idp.example.com/.well-known/jwks.json", // validated; KeySet injected below
 		"CLOUDFRONT_DOMAIN":        "media.example.com",

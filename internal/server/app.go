@@ -21,7 +21,9 @@ import (
 	"media-api/internal/handlers"
 	"media-api/internal/media"
 	"media-api/internal/middleware"
+	"media-api/internal/repository"
 	"media-api/internal/repository/memory"
+	"media-api/internal/repository/postgres"
 	"media-api/internal/security"
 )
 
@@ -30,15 +32,43 @@ import (
 type Overrides struct {
 	KeyProvider security.PrivateKeyProvider
 	KeySet      keyfunc.Keyfunc
-	Store       *memory.Store
-	Now         func() time.Time
+	// Store replaces the configured repository. The caller keeps ownership:
+	// App.Close does not close an injected store.
+	Store repository.Store
+	Now   func() time.Time
+}
+
+// App is the assembled application: the HTTP handler plus the resources it
+// owns. Call Close after the HTTP server has drained.
+type App struct {
+	Handler http.Handler
+	closers []func() error
+}
+
+// Close releases owned resources (database connections). It is safe to call
+// more than once.
+func (a *App) Close() error {
+	var errs []error
+	for i := len(a.closers) - 1; i >= 0; i-- {
+		errs = append(errs, a.closers[i]())
+	}
+	a.closers = nil
+	return errors.Join(errs...)
 }
 
 // Build assembles the application from validated configuration. It fails
-// fast when the CloudFront signing key cannot be loaded; a missing JWKS at
-// startup is tolerated (requests are rejected and /readyz reports
-// not-ready until keys are available).
-func Build(ctx context.Context, cfg *config.Config, logger *slog.Logger, ov Overrides) (http.Handler, error) {
+// fast when the CloudFront signing key cannot be loaded or the configured
+// database is unreachable or not migrated; a missing JWKS at startup is
+// tolerated (requests are rejected and /readyz reports not-ready until keys
+// are available). On error, everything Build opened is closed again.
+func Build(ctx context.Context, cfg *config.Config, logger *slog.Logger, ov Overrides) (_ *App, err error) {
+	app := &App{}
+	defer func() {
+		if err != nil {
+			_ = app.Close()
+		}
+	}()
+
 	now := ov.Now
 	if now == nil {
 		now = time.Now
@@ -47,7 +77,6 @@ func Build(ctx context.Context, cfg *config.Config, logger *slog.Logger, ov Over
 	// CloudFront signing key.
 	kp := ov.KeyProvider
 	if kp == nil {
-		var err error
 		if kp, err = newKeyProvider(ctx, cfg); err != nil {
 			return nil, err
 		}
@@ -104,14 +133,12 @@ func Build(ctx context.Context, cfg *config.Config, logger *slog.Logger, ov Over
 	// Repositories.
 	store := ov.Store
 	if store == nil {
-		if cfg.App.DataFile != "" {
-			store, err = memory.LoadFile(cfg.App.DataFile)
-		} else {
-			logger.Warn("using built-in sample dataset")
-			store, err = memory.New(memory.SampleDataset())
-		}
-		if err != nil {
+		var closeStore func() error
+		if store, closeStore, err = newStore(ctx, cfg, logger); err != nil {
 			return nil, err
+		}
+		if closeStore != nil {
+			app.closers = append(app.closers, closeStore)
 		}
 	}
 
@@ -137,7 +164,7 @@ func Build(ctx context.Context, cfg *config.Config, logger *slog.Logger, ov Over
 		Now:    now,
 	}
 
-	return NewRouter(RouterOptions{
+	app.Handler = NewRouter(RouterOptions{
 		Handlers:          h,
 		Verifier:          verifier,
 		Logger:            logger,
@@ -150,7 +177,42 @@ func Build(ctx context.Context, cfg *config.Config, logger *slog.Logger, ov Over
 		IPBurst:           cfg.RateLimit.IPBurst,
 		PlaybackPerMinute: cfg.RateLimit.PlaybackPerMinute,
 		PlaybackBurst:     cfg.RateLimit.PlaybackBurst,
-	}), nil
+	})
+	return app, nil
+}
+
+// newStore constructs the repository selected by APP_STORAGE_DRIVER. Config
+// validation guarantees the driver is known and, outside local/dev,
+// explicitly chosen; there is no fallback between drivers.
+func newStore(ctx context.Context, cfg *config.Config, logger *slog.Logger) (repository.Store, func() error, error) {
+	switch cfg.Storage.Driver {
+	case config.StoragePostgres:
+		st := cfg.Storage
+		s, err := postgres.Open(ctx, postgres.Options{
+			URL:             st.DatabaseURL.Reveal(),
+			MaxOpenConns:    st.MaxOpenConns,
+			MaxIdleConns:    st.MaxIdleConns,
+			ConnMaxLifetime: st.ConnMaxLifetime,
+			ConnMaxIdleTime: st.ConnMaxIdleTime,
+			ConnectTimeout:  st.ConnectTimeout,
+		})
+		if err != nil {
+			return nil, nil, fmt.Errorf("open PostgreSQL storage: %w", err)
+		}
+		logger.Info("using PostgreSQL storage",
+			slog.Int("max_open_conns", st.MaxOpenConns), slog.Int("max_idle_conns", st.MaxIdleConns))
+		return s, s.Close, nil
+	case config.StorageMemory:
+		if cfg.App.DataFile != "" {
+			s, err := memory.LoadFile(cfg.App.DataFile)
+			return s, nil, err
+		}
+		logger.Warn("using built-in sample dataset")
+		s, err := memory.New(memory.SampleDataset())
+		return s, nil, err
+	default:
+		return nil, nil, fmt.Errorf("unsupported storage driver %q", cfg.Storage.Driver)
+	}
 }
 
 func newKeyProvider(ctx context.Context, cfg *config.Config) (security.PrivateKeyProvider, error) {

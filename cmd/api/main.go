@@ -2,9 +2,11 @@
 //
 // Usage:
 //
-//	media-api              start the server (configuration from env)
-//	media-api healthcheck  probe /healthz on localhost (container HEALTHCHECK)
-//	media-api version      print the build version
+//	media-api                          start the server (configuration from env)
+//	media-api healthcheck              probe /healthz on localhost (container HEALTHCHECK)
+//	media-api version                  print the build version
+//	media-api migrate up|status        apply / inspect PostgreSQL schema migrations
+//	media-api migrate seed-dev [-file] load development data (local/dev only)
 package main
 
 import (
@@ -34,6 +36,8 @@ func run(args []string) int {
 		switch args[0] {
 		case "healthcheck":
 			return healthcheck()
+		case "migrate":
+			return migrateCommand(args[1:], os.LookupEnv, os.Stdout, os.Stderr)
 		case "version":
 			fmt.Println(version)
 			return 0
@@ -57,21 +61,28 @@ func run(args []string) int {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	handler, err := server.Build(ctx, cfg, logger, server.Overrides{})
+	app, err := server.Build(ctx, cfg, logger, server.Overrides{})
 	if err != nil {
 		logger.Error("startup failed", slog.String("error", err.Error()))
 		return 1
 	}
+	// Runs after Run returns, i.e. once in-flight requests have drained.
+	defer func() {
+		if err := app.Close(); err != nil {
+			logger.Error("closing resources failed", slog.String("error", err.Error()))
+		}
+	}()
 	logger.Info("configuration loaded",
 		slog.String("cloudfront_domain", cfg.CloudFront.Domain),
 		slog.String("cloudfront_public_key_id", cfg.CloudFront.PublicKeyID),
 		slog.String("cloudfront_hash_algorithm", cfg.CloudFront.HashAlgorithm),
 		slog.String("private_key_source", cfg.CloudFront.PrivateKeySource),
+		slog.String("storage_driver", cfg.Storage.Driver),
 		slog.Duration("policy_ttl", cfg.CloudFront.PolicyTTL),
 		slog.String("jwt_issuer", cfg.JWT.Issuer),
 		slog.Any("allowed_origins", cfg.App.AllowedOrigins))
 
-	srv := server.NewHTTPServer(cfg, handler, logger)
+	srv := server.NewHTTPServer(cfg, app.Handler, logger)
 	if err := server.Run(ctx, srv, cfg.App.ShutdownTimeout, logger); err != nil {
 		logger.Error("server error", slog.String("error", err.Error()))
 		return 1

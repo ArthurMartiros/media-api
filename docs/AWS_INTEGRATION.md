@@ -23,6 +23,7 @@ The application assumes **nothing else exists**: no NAT gateway, compute, databa
 | CloudFront **private key** | PEM matching that public key, in Secrets Manager (preferred) or a mounted secret |
 | Outbound HTTPS to the IdP JWKS | The only internet dependency |
 | No S3 permissions | Playback goes CloudFront → OAC → S3. The app never touches the bucket |
+| PostgreSQL (when `APP_STORAGE_DRIVER=postgres`) | Any PostgreSQL ≥ 14 reachable from the private subnets (tested with 18), for example Amazon RDS or Aurora PostgreSQL. **Not provisioned anywhere yet; it is paid infrastructure and needs approval.** The app needs one database and a role with `SELECT` on `users`, `media`, `access_grants` and `schema_migrations`. A separate migration role owns the schema and runs `media-api migrate up`. `DATABASE_URL` comes from Secrets Manager via the orchestrator's secret injection, with `sslmode=verify-full` against the RDS CA bundle |
 
 ## Infrastructure contract (to implement in `media-ops-platform`)
 
@@ -131,7 +132,8 @@ Requirements, since the VPC has no NAT gateways or compute today:
 | **Secrets Manager** | Interface endpoint `com.amazonaws.eu-central-1.secretsmanager` |
 | **ECR image pull** | Interface endpoints `ecr.api`, `ecr.dkr` and the **S3 gateway endpoint** (layers come from S3) |
 | **Logs** | Interface endpoint `logs` (awslogs driver) |
-| **Security groups** | Task: inbound 8080 from the ALB security group only; outbound 443 to endpoints and the IdP |
+| **Security groups** | Task: inbound 8080 from the ALB security group only; outbound 443 to endpoints and the IdP, and 5432 to the database security group |
+| **Database** | Database security group: inbound 5432 from the task/pod security group only. Private subnets, no public accessibility |
 
 These choices add **paid resources** (ALB, NAT or interface endpoints, Fargate). They need explicit approval and belong in the Terraform repository.
 
@@ -154,7 +156,7 @@ Kubernetes: the same image with a `securityContext` of `runAsNonRoot: true`, `re
 
 Once the real key is available to a local or dev deployment:
 
-1. Upload a test HLS package to `s3://media-ops-platform-dev-099989192901/media/<id>/` and add `<id>` to `APP_DATA_FILE`.
+1. Upload a test HLS package to `s3://media-ops-platform-dev-099989192901/media/<id>/` and add `<id>` to the dataset: a `media` row in PostgreSQL, or `APP_DATA_FILE` with the memory driver.
 2. Run `scripts/playback-check.sh`. Expect `200` with cookies and `403` without.
 3. Fetch a variant playlist and a segment with the same cookies → `200`.
 4. Fetch `/media/<other-id>/master.m3u8` with the same cookies → `403`.

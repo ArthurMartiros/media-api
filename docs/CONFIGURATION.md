@@ -13,11 +13,25 @@ All configuration comes from environment variables, which are validated together
 | `APP_LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error` |
 | `APP_ALLOWED_ORIGINS` | empty (no CORS) | Comma-separated `scheme://host[:port]`. No wildcards, paths or credentials. `https` required outside local |
 | `APP_TRUSTED_PROXIES` | empty | CIDRs or IPs of load balancers whose `X-Forwarded-For` is trusted (e.g. the VPC CIDR `10.20.0.0/16` behind an ALB) |
-| `APP_DATA_FILE` | empty (built-in sample data) | JSON dataset for the in-memory repository ([example](../deployments/data/example-data.json)). **Required in `production`** |
+| `APP_DATA_FILE` | empty (built-in sample data) | `APP_STORAGE_DRIVER=memory` only: JSON dataset ([example](../deployments/data/example-data.json)). **Required in `production` with the memory driver**; rejected with `postgres` |
 | `APP_MAX_BODY_BYTES` | `16384` | 1024–1048576 |
 | `APP_REQUEST_TIMEOUT_SECONDS` | `15` | 1–120 |
 | `APP_READ_HEADER_TIMEOUT_SECONDS` | `5` | 1–60 |
 | `APP_SHUTDOWN_TIMEOUT_SECONDS` | `20` | 1–300. Keep below the orchestrator's stop timeout |
+
+## Storage
+
+| Variable | Default | Rules |
+|---|---|---|
+| `APP_STORAGE_DRIVER` | `memory` when `APP_ENV` is `local` or `dev`; **required** in `staging` and `production` | `memory` or `postgres`. Setting `DATABASE_URL` with `memory` is an error, so a forgotten driver cannot silently fall back to in-memory data |
+| `DATABASE_URL` | — | **Required with `postgres`. Secret** (it prints as `[REDACTED]`; never logged or echoed in errors). URL form `postgres://user:password@host:5432/db?sslmode=verify-full`. `sslmode` must be `require`, `verify-ca` or `verify-full` unless `APP_ENV=local` |
+| `DATABASE_MAX_OPEN_CONNS` | `10` | 1–200 connections per process |
+| `DATABASE_MAX_IDLE_CONNS` | `5` | 1 to `DATABASE_MAX_OPEN_CONNS` |
+| `DATABASE_CONN_MAX_LIFETIME_SECONDS` | `1800` | 60–86400 |
+| `DATABASE_CONN_MAX_IDLE_TIME_SECONDS` | `300` | 10–3600 |
+| `DATABASE_CONNECT_TIMEOUT_SECONDS` | `5` | 1–60. Startup connection and schema check |
+
+`media-api migrate` reads only `APP_ENV`, `DATABASE_URL` and the `DATABASE_*` settings. See the README section [PostgreSQL storage](../README.md#postgresql-storage).
 
 ## JWT
 
@@ -107,7 +121,8 @@ With the default CloudFront domain, browsers will not send cookies issued by the
 
 ```bash
 APP_ENV=production
-APP_DATA_FILE=/etc/media-api/data.json
+APP_STORAGE_DRIVER=postgres
+DATABASE_URL=<from a secret: postgres://...?sslmode=verify-full>
 APP_ALLOWED_ORIGINS=https://app.example.com
 CLOUDFRONT_DOMAIN=media.example.com
 CLOUDFRONT_COOKIE_DOMAIN=example.com

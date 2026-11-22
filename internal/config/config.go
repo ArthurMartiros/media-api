@@ -50,6 +50,7 @@ type Config struct {
 	CloudFront CloudFrontConfig
 	AWS        AWSConfig
 	RateLimit  RateLimitConfig
+	Storage    StorageConfig
 }
 
 // AppConfig holds HTTP server and general settings.
@@ -167,6 +168,8 @@ func Load(lookup LookupFunc) (*Config, error) {
 	cfg.RateLimit.IPPerSecond = p.float("RATE_LIMIT_IP_PER_SECOND", 20)
 	cfg.RateLimit.IPBurst = p.integer("RATE_LIMIT_IP_BURST", 40)
 
+	cfg.Storage = parseStorage(p, cfg.App.Env)
+
 	if err := errors.Join(append(p.errs, cfg.Validate())...); err != nil {
 		return nil, err
 	}
@@ -215,9 +218,7 @@ func (c *Config) Validate() error {
 	checkRange(&errs, "APP_REQUEST_TIMEOUT_SECONDS", c.App.RequestTimeout, time.Second, 2*time.Minute)
 	checkRange(&errs, "APP_READ_HEADER_TIMEOUT_SECONDS", c.App.ReadHeaderTimeout, time.Second, time.Minute)
 	checkRange(&errs, "APP_SHUTDOWN_TIMEOUT_SECONDS", c.App.ShutdownTimeout, time.Second, 5*time.Minute)
-	if c.App.Env == EnvProduction && c.App.DataFile == "" {
-		add("APP_DATA_FILE is required in production; built-in sample data is not allowed")
-	}
+	validateStorage(c.Storage, c.App.Env, c.App.DataFile, add, &errs)
 
 	// JWT
 	if c.JWT.Issuer == "" {

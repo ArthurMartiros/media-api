@@ -35,23 +35,25 @@ flowchart TB
         cf[cloudfront<br/>policy, signer, cookies]
         repo[repository<br/>interfaces + domain records]
         mem[repository/memory<br/>in-memory adapter]
+        pg[repository/postgres<br/>PostgreSQL adapter + migrations]
         sec[security<br/>key providers, input validation]
     end
     resp[pkg/response<br/>JSON envelope]
 
     main --> config & server
-    server --> mw & handlers & auth & cf & mem & sec
+    server --> mw & handlers & auth & cf & mem & pg & sec
     handlers --> media & resp
     mw --> auth & resp
     media --> authz & cf & repo
     authz --> repo
     mem --> repo
+    pg --> repo
     cf --> sec
 ```
 
 | Package | Responsibility | Depends on |
 |---|---|---|
-| `cmd/api` | Process entry point, `SIGTERM`/`SIGINT` handling, `healthcheck` and `version` subcommands | config, server |
+| `cmd/api` | Process entry point, `SIGTERM`/`SIGINT` handling, `healthcheck`, `version` and `migrate` subcommands | config, server, repository/postgres |
 | `cmd/devtoken` | Generates throwaway local keys and JWKS, mints dev tokens. Never imported by the API | devauth |
 | `internal/config` | Loads env vars, validates everything up front, enforces non-local constraints | stdlib |
 | `internal/server` | Builds the dependency graph, router and `http.Server`; graceful shutdown | all |
@@ -64,6 +66,7 @@ flowchart TB
 | `internal/security` | `PrivateKeyProvider` (file, Secrets Manager), PEM parsing, ID/path allow-lists | AWS SDK (Secrets Manager only) |
 | `internal/repository` | `UserRepository`, `MediaRepository`, `AccessRepository`, `Pinger` | — |
 | `internal/repository/memory` | Thread-safe in-memory adapter with dataset validation | repository |
+| `internal/repository/postgres` | PostgreSQL adapter (`database/sql` + pgx), embedded versioned migrations, opt-in dataset import | repository, security, pgx |
 | `pkg/response` | Uniform success and error envelopes | — |
 
 ## Request flow: playback session
@@ -115,7 +118,14 @@ sequenceDiagram
 7. **SHA-256 signatures by default.** CloudFront supports SHA-1 (its default) and SHA-256 when the `CloudFront-Hash-Algorithm` cookie is present. SHA-256 is the default here and SHA-1 is configurable for compatibility.
 8. **Fail-fast startup and fail-closed runtime.** Invalid config or an unreadable signing key aborts startup. If the JWKS is unreachable the process still starts, but `/readyz` reports `503`, every token is rejected, and the orchestrator does not route traffic to the instance.
 9. **Business logic is independent of HTTP.** `media.Service` takes and returns domain types, and the handlers only translate. A future gRPC or queue interface could reuse the services unchanged.
-10. **No database yet.** The in-memory adapter (seed data or `APP_DATA_FILE`) is enough to develop and validate the security model. The repository interfaces match the queries a relational adapter would need (`ListAccessibleMediaIDs` is one indexed query), so adding a database means one new package and a wiring change in `server.Build`. Introducing one should be its own ADR: it brings connection management, migrations, credentials (Secrets Manager or IAM auth) and VPC networking, and none of those exist in the current environment.
+10. **PostgreSQL behind the repository interfaces.** `APP_STORAGE_DRIVER` selects the `postgres` adapter or the in-memory one, and nothing else changes. Specifically:
+    - Staging and production must choose a driver explicitly.
+    - Schema changes are versioned SQL files embedded in the binary. They are applied only by `media-api migrate up`, never at startup, so a rolling deploy cannot race migrations and a pod never needs DDL privileges.
+    - The API checks at startup that the schema is current and refuses to start otherwise.
+    - The pool is bounded per process, and `/readyz` tracks database reachability.
+    - Identifiers use `COLLATE "C"` so keyset pagination matches the in-memory adapter.
+    - A contract test runs both adapters against the same dataset and requires identical results.
+    The memory adapter stays for development and unit tests.
 
 ## Concurrency and lifecycle
 
@@ -128,7 +138,7 @@ sequenceDiagram
 
 | Need | Where |
 |---|---|
-| Database (PostgreSQL/DynamoDB) | New `internal/repository/<driver>` implementing the three interfaces; select it in `server.Build` |
+| Another database (e.g. DynamoDB) | New `internal/repository/<driver>` implementing `repository.Store`; add a driver to `config` and `server.newStore` |
 | Different key store (KMS-backed signing, Vault) | Implement `security.PrivateKeyProvider` |
 | Group- or role-based access | Extend `authorization.Service` (for example claims-based groups) |
 | Distributed rate limiting | Replace `middleware.KeyedLimiter` with a Redis-backed limiter, or rely on AWS WAF |
