@@ -133,6 +133,7 @@ sequenceDiagram
     - A shared contract script (`internal/repository/repotest`) runs against both adapters and is compared step by step.
     - Uploads are recorded in two parts: what the client **declared** when the upload was created (`upload_content_type`, `upload_size_bytes`, required for `pending_upload`), and what object storage **reported** when it was verified (`source_version_id`, `source_etag`, `source_size_bytes`, `source_content_type`, persisted atomically with `pending_upload → uploaded` and required to match the declaration). A version ID is required unless the caller explicitly opts out for unversioned local emulators. Media that predates uploads keeps these fields empty.
     - Exposed through `media.UploadService` and the upload endpoints (`POST /v1/media`, `/upload-url`, `/complete`; see [API.md](API.md#uploads)), which are registered only when `OBJECT_STORE_DRIVER=s3`. The service authorizes owner-only management before deriving any key, verifies the object with one bounded `HeadObject` and records it in one transition.
+    - Abandoned uploads are failed (`upload_expired`) by `media.PendingUploadCleaner`, a background loop started by `server.Build` on the process context when uploads are enabled and stopped by `App.Close` before the database closes. It expires only uploads whose latest URL (recorded on every issuance) expired more than the grace period ago, in bounded `SKIP LOCKED` batches, so it is safe on every replica at once.
 
 ## Concurrency and lifecycle
 

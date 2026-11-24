@@ -74,7 +74,8 @@ const (
 func pending(id, owner, title string, at time.Time) repository.Media {
 	return repository.Media{ID: id, OwnerID: owner, Title: title, Description: "d " + id, DurationSeconds: 7,
 		Status: repository.MediaStatusPendingUpload, CreatedAt: at,
-		UploadContentType: declaredType, UploadSizeBytes: declaredSize}
+		UploadContentType: declaredType, UploadSizeBytes: declaredSize,
+		UploadURLExpiresAt: at.Add(15 * time.Minute)}
 }
 
 // sortedKeys keeps Script deterministic, so traces can be compared step by
@@ -367,12 +368,33 @@ func RunWriterContract(t *testing.T, newStore Factory) {
 	t.Run("pending upload limit under concurrency", func(t *testing.T) {
 		testPendingUploadLimitConcurrent(t, newStore(t, memory.SampleDataset()))
 	})
+	t.Run("expire stale pending uploads", func(t *testing.T) {
+		testExpireStale(t, newStore(t, memory.SampleDataset()))
+	})
+	t.Run("expire in bounded batches", func(t *testing.T) {
+		testExpireBatches(t, newStore(t, memory.SampleDataset()))
+	})
+	t.Run("record upload URL", func(t *testing.T) {
+		testRecordUploadURL(t, newStore(t, memory.SampleDataset()))
+	})
+	t.Run("concurrent cleaners", func(t *testing.T) {
+		testConcurrentCleaners(t, newStore(t, memory.SampleDataset()))
+	})
+	t.Run("completion racing cleanup", func(t *testing.T) {
+		testCompletionRacingCleanup(t, newStore(t, memory.SampleDataset()))
+	})
 	t.Run("cancelled context", func(t *testing.T) {
 		s := newStore(t, memory.SampleDataset())
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
 		if _, err := s.CreateMedia(ctx, pending("vid-c", "user-alice", "t", Base)); !errors.Is(err, context.Canceled) {
 			t.Errorf("CreateMedia: %v", err)
+		}
+		if _, err := s.ExpireStalePendingUploads(ctx, Base, 10, Base); !errors.Is(err, context.Canceled) {
+			t.Errorf("ExpireStalePendingUploads: %v", err)
+		}
+		if err := s.RecordUploadURL(ctx, "vid-alice-001", Base); !errors.Is(err, context.Canceled) {
+			t.Errorf("RecordUploadURL: %v", err)
 		}
 		tr := repository.MediaTransition{MediaID: "vid-alice-001", From: repository.MediaStatusReady, To: repository.MediaStatusDisabled, At: Base}
 		if _, err := s.TransitionMedia(ctx, tr); !errors.Is(err, context.Canceled) {
@@ -582,5 +604,233 @@ func testPendingUploadLimitConcurrent(t *testing.T, s WriteStore) {
 	wg.Wait()
 	if ok != limit || limited != n-limit || len(other) > 0 {
 		t.Fatalf("created %d, limited %d, errors %v; want exactly %d created", ok, limited, other, limit)
+	}
+}
+
+// pendingExpiring is a pending upload whose latest URL expires at exp.
+func pendingExpiring(id, owner string, exp time.Time) repository.Media {
+	m := pending(id, owner, "t", Base)
+	m.UploadURLExpiresAt = exp
+	return m
+}
+
+func mustCreate(t *testing.T, s WriteStore, m repository.Media) repository.Media {
+	t.Helper()
+	got, err := s.CreateMedia(context.Background(), m)
+	if err != nil {
+		t.Fatalf("create %s: %v", m.ID, err)
+	}
+	return got
+}
+
+func mustGet(t *testing.T, s WriteStore, id string) repository.Media {
+	t.Helper()
+	m, err := s.GetMedia(context.Background(), id)
+	if err != nil {
+		t.Fatalf("get %s: %v", id, err)
+	}
+	return m
+}
+
+func move(t *testing.T, s WriteStore, tr repository.MediaTransition) {
+	t.Helper()
+	if _, err := s.TransitionMedia(context.Background(), tr); err != nil {
+		t.Fatalf("transition %s %s→%s: %v", tr.MediaID, tr.From, tr.To, err)
+	}
+}
+
+func testExpireStale(t *testing.T, s WriteStore) {
+	ctx := context.Background()
+	old := Base.Add(time.Minute)
+	stale1 := mustCreate(t, s, pendingExpiring("vid-stale-1", "user-alice", old))
+	stale2 := mustCreate(t, s, pendingExpiring("vid-stale-2", "user-bob", old.Add(time.Minute)))
+	mustCreate(t, s, pendingExpiring("vid-recent", "user-alice", Base.Add(10*time.Hour)))
+	// Old records in every other state must be left alone.
+	mustCreate(t, s, pendingExpiring("vid-old-up", "user-alice", old))
+	up := repository.MediaTransition{MediaID: "vid-old-up", From: repository.MediaStatusPendingUpload, To: repository.MediaStatusUploaded, At: Base}
+	withSource(&up, "uploads/vid-old-up/source.mp4", "v1")
+	move(t, s, up)
+	mustCreate(t, s, pendingExpiring("vid-old-failed", "user-alice", old))
+	move(t, s, repository.MediaTransition{MediaID: "vid-old-failed", From: repository.MediaStatusPendingUpload, To: repository.MediaStatusFailed, FailureReason: "other", At: Base})
+	mustCreate(t, s, pendingExpiring("vid-old-off", "user-alice", old))
+	move(t, s, repository.MediaTransition{MediaID: "vid-old-off", From: repository.MediaStatusPendingUpload, To: repository.MediaStatusDisabled, At: Base})
+	before := map[string]repository.Media{}
+	for _, id := range []string{"vid-old-up", "vid-old-failed", "vid-old-off", "vid-alice-001", "vid-alice-003", "vid-recent"} {
+		before[id] = mustGet(t, s, id)
+	}
+
+	at := Base.Add(2 * time.Hour)
+	ids, err := s.ExpireStalePendingUploads(ctx, Base.Add(time.Hour), 100, at)
+	if err != nil || !slices.Equal(ids, []string{"vid-stale-1", "vid-stale-2"}) {
+		t.Fatalf("expired %v, %v", ids, err)
+	}
+	for _, orig := range []repository.Media{stale1, stale2} {
+		m := mustGet(t, s, orig.ID)
+		want := orig
+		want.Status, want.FailureReason = repository.MediaStatusFailed, repository.FailureReasonUploadExpired
+		if !reflect.DeepEqual(m, want) {
+			t.Errorf("%s after expiry:\n got  %+v\n want %+v", orig.ID, m, want)
+		}
+	}
+	for id, b := range before {
+		if m := mustGet(t, s, id); !reflect.DeepEqual(m, b) {
+			t.Errorf("%s changed:\n got  %+v\n want %+v", id, m, b)
+		}
+	}
+	// Nothing left to expire; expiry is idempotent.
+	if ids, err := s.ExpireStalePendingUploads(ctx, Base.Add(time.Hour), 100, at); err != nil || len(ids) != 0 {
+		t.Fatalf("second run: %v %v", ids, err)
+	}
+	// Expired uploads free their owner's pending-upload slots.
+	if _, err := s.CreatePendingUpload(ctx, pendingExpiring("vid-after", "user-bob", Base.Add(time.Hour)), 1); err != nil {
+		t.Fatalf("slot not freed: %v", err)
+	}
+	for _, limit := range []int{0, -1, repository.MaxExpireBatch + 1} {
+		if _, err := s.ExpireStalePendingUploads(ctx, at, limit, at); !errors.Is(err, repository.ErrInvalidMedia) {
+			t.Errorf("limit %d: %v", limit, err)
+		}
+	}
+}
+
+func testExpireBatches(t *testing.T, s WriteStore) {
+	ctx := context.Background()
+	var want []string
+	for i := 5; i >= 1; i-- { // created newest first: order must come from the expiry
+		id := fmt.Sprintf("vid-batch-%d", i)
+		mustCreate(t, s, pendingExpiring(id, "user-carol", Base.Add(time.Duration(i)*time.Minute)))
+		want = append([]string{id}, want...)
+	}
+	var got []string
+	for _, n := range []int{2, 2, 1, 0} {
+		ids, err := s.ExpireStalePendingUploads(ctx, Base.Add(time.Hour), 2, Base.Add(time.Hour))
+		if err != nil || len(ids) != n {
+			t.Fatalf("batch: %v %v, want %d", ids, err, n)
+		}
+		got = append(got, ids...)
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("expired %v, want oldest first %v", got, want)
+	}
+}
+
+func testRecordUploadURL(t *testing.T, s WriteStore) {
+	ctx := context.Background()
+	mustCreate(t, s, pendingExpiring("vid-renew", "user-alice", Base.Add(15*time.Minute)))
+	renewed := Base.Add(5 * time.Hour)
+	if err := s.RecordUploadURL(ctx, "vid-renew", renewed); err != nil {
+		t.Fatal(err)
+	}
+	// An older (slower) renewal cannot shorten it.
+	if err := s.RecordUploadURL(ctx, "vid-renew", Base.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if m := mustGet(t, s, "vid-renew"); !m.UploadURLExpiresAt.Equal(NormalizeForTest(renewed)) {
+		t.Fatalf("expiry = %v, want %v", m.UploadURLExpiresAt, renewed)
+	}
+	// A cutoff past the original but before the renewed expiry keeps it.
+	if ids, _ := s.ExpireStalePendingUploads(ctx, Base.Add(4*time.Hour), 100, Base.Add(4*time.Hour)); slices.Contains(ids, "vid-renew") {
+		t.Fatal("renewed upload expired")
+	}
+	if ids, _ := s.ExpireStalePendingUploads(ctx, renewed.Add(time.Second), 100, renewed); !slices.Contains(ids, "vid-renew") {
+		t.Fatal("upload not expired after its renewed URL")
+	}
+	// Once not pending, renewal is refused.
+	if err := s.RecordUploadURL(ctx, "vid-renew", renewed.Add(time.Hour)); !errors.Is(err, repository.ErrStatusConflict) {
+		t.Fatalf("renewal of expired upload: %v", err)
+	}
+	if err := s.RecordUploadURL(ctx, "vid-alice-001", Base); !errors.Is(err, repository.ErrStatusConflict) {
+		t.Fatalf("renewal of ready media: %v", err)
+	}
+	if err := s.RecordUploadURL(ctx, "vid-missing", Base); !errors.Is(err, repository.ErrNotFound) {
+		t.Fatalf("missing media: %v", err)
+	}
+	if err := s.RecordUploadURL(ctx, "vid-alice-001", time.Time{}); !errors.Is(err, repository.ErrInvalidMedia) {
+		t.Fatalf("zero expiry: %v", err)
+	}
+}
+
+// NormalizeForTest is repository.NormalizeTime, named for readability.
+func NormalizeForTest(t time.Time) time.Time { return repository.NormalizeTime(t) }
+
+func testConcurrentCleaners(t *testing.T, s WriteStore) {
+	const n, workers, batch = 20, 6, 3
+	for i := range n {
+		mustCreate(t, s, pendingExpiring(fmt.Sprintf("vid-cc-%02d", i), "user-carol", Base.Add(time.Duration(i+1)*time.Second)))
+	}
+	var (
+		wg   sync.WaitGroup
+		mu   sync.Mutex
+		seen = map[string]int{}
+		errs []error
+	)
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				ids, err := s.ExpireStalePendingUploads(context.Background(), Base.Add(time.Hour), batch, Base.Add(time.Hour))
+				mu.Lock()
+				for _, id := range ids {
+					seen[id]++
+				}
+				if err != nil {
+					errs = append(errs, err)
+				}
+				mu.Unlock()
+				if err != nil || len(ids) == 0 {
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if len(errs) > 0 || len(seen) != n {
+		t.Fatalf("expired %d distinct of %d, errors %v", len(seen), n, errs)
+	}
+	for id, c := range seen {
+		if c != 1 {
+			t.Errorf("%s expired %d times", id, c)
+		}
+	}
+}
+
+func testCompletionRacingCleanup(t *testing.T, s WriteStore) {
+	for i := range 10 {
+		id := fmt.Sprintf("vid-race-%02d", i)
+		mustCreate(t, s, pendingExpiring(id, "user-carol", Base.Add(time.Minute)))
+		tr := repository.MediaTransition{MediaID: id, From: repository.MediaStatusPendingUpload, To: repository.MediaStatusUploaded, At: Base.Add(time.Hour)}
+		withSource(&tr, "uploads/"+id+"/source.mp4", "v1")
+		var (
+			wg      sync.WaitGroup
+			doneErr error
+			expired []string
+			expErr  error
+		)
+		wg.Add(2)
+		go func() { defer wg.Done(); _, doneErr = s.TransitionMedia(context.Background(), tr) }()
+		go func() {
+			defer wg.Done()
+			expired, expErr = s.ExpireStalePendingUploads(context.Background(), Base.Add(time.Hour), 100, Base.Add(time.Hour))
+		}()
+		wg.Wait()
+		if expErr != nil {
+			t.Fatal(expErr)
+		}
+		m := mustGet(t, s, id)
+		switch {
+		case doneErr == nil && !slices.Contains(expired, id):
+			if m.Status != repository.MediaStatusUploaded || m.SourceVersionID != "v1" {
+				t.Fatalf("completion won but stored %+v", m)
+			}
+		case errors.Is(doneErr, repository.ErrStatusConflict) && slices.Contains(expired, id):
+			if m.Status != repository.MediaStatusFailed || m.FailureReason != repository.FailureReasonUploadExpired || m.SourceETag != "" {
+				t.Fatalf("cleanup won but stored %+v", m)
+			}
+		case errors.Is(doneErr, repository.ErrStatusConflict) && !slices.Contains(expired, id):
+			// Exactly one of them must take the record.
+			t.Fatalf("neither completion nor cleanup took %s: %+v", id, m)
+		default:
+			t.Fatalf("both won or unexpected: completion %v, expired %v, stored %+v", doneErr, expired, m)
+		}
 	}
 }

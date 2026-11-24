@@ -60,15 +60,20 @@ func Import(ctx context.Context, db *sql.DB, ds Dataset) (ImportResult, error) {
 			`INSERT INTO media (id, owner_id, title, description, duration_seconds, status, manifest_path, created_at,
 			                   source_object_key, published_at, failure_reason,
 			                   upload_content_type, upload_size_bytes,
-			                   source_version_id, source_etag, source_size_bytes, source_content_type)
+			                   source_version_id, source_etag, source_size_bytes, source_content_type,
+			                   upload_url_expires_at)
 			 VALUES ($1, $2, $3, $4, $5, $6, $7, COALESCE($8, now()),
 			         $9, COALESCE($10, CASE WHEN $6 = 'ready' THEN COALESCE($8, now()) END), $11,
-			         $12, $13, $14, $15, $16, $17)
+			         $12, $13, $14, $15, $16, $17,
+			         -- Pending uploads without a recorded URL expiry get the
+			         -- conservative legacy default (repository.WithLegacyDefaults).
+			         COALESCE($18, CASE WHEN $6 = 'pending_upload' THEN now() + interval '3600 seconds' END))
 			 ON CONFLICT (id) DO NOTHING`,
 			m.ID, m.OwnerID, m.Title, m.Description, m.DurationSeconds, string(m.Status), m.ManifestPath, nullTime(m.CreatedAt),
 			nullString(m.SourceObjectKey), nullTime(m.PublishedAt), m.FailureReason,
 			m.UploadContentType, m.UploadSizeBytes,
-			m.SourceVersionID, m.SourceETag, m.SourceSizeBytes, m.SourceContentType)
+			m.SourceVersionID, m.SourceETag, m.SourceSizeBytes, m.SourceContentType,
+			nullTime(m.UploadURLExpiresAt))
 		if err != nil {
 			return res, err
 		}

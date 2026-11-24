@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -70,10 +71,12 @@ func New(ds Dataset) (*Store, error) {
 		}
 		s.users[u.ID] = u
 	}
+	loadedAt := time.Now()
 	for _, m := range ds.Media {
-		m = repository.WithLegacyDefaults(m)
+		m = repository.WithLegacyDefaults(m, loadedAt)
 		m.CreatedAt = repository.NormalizeTime(m.CreatedAt)
 		m.PublishedAt = repository.NormalizeTime(m.PublishedAt)
+		m.UploadURLExpiresAt = repository.NormalizeTime(m.UploadURLExpiresAt)
 		if !security.ValidMediaID(m.ID) {
 			errs = append(errs, fmt.Errorf("media %q: invalid id", m.ID))
 			continue
@@ -306,4 +309,70 @@ func (s *Store) TransitionMedia(ctx context.Context, t repository.MediaTransitio
 	}
 	s.media[next.ID] = next
 	return next, nil
+}
+
+// RecordUploadURL implements repository.MediaWriter.
+func (s *Store) RecordUploadURL(ctx context.Context, mediaID string, expiresAt time.Time) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if expiresAt.IsZero() {
+		return fmt.Errorf("%w: upload URL expiry is required", repository.ErrInvalidMedia)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m, ok := s.media[mediaID]
+	switch {
+	case !ok:
+		return repository.ErrNotFound
+	case m.Status != repository.MediaStatusPendingUpload:
+		return fmt.Errorf("%w: media is %s", repository.ErrStatusConflict, m.Status)
+	}
+	if e := repository.NormalizeTime(expiresAt); e.After(m.UploadURLExpiresAt) {
+		m.UploadURLExpiresAt = e
+		s.media[mediaID] = m
+	}
+	return nil
+}
+
+// ExpireStalePendingUploads implements repository.MediaWriter. The scan and
+// the updates happen under the store mutex, so concurrent callers never
+// expire the same record twice.
+func (s *Store) ExpireStalePendingUploads(ctx context.Context, cutoff time.Time, limit int, at time.Time) ([]string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if limit < 1 || limit > repository.MaxExpireBatch {
+		return nil, fmt.Errorf("%w: batch size must be between 1 and %d", repository.ErrInvalidMedia, repository.MaxExpireBatch)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var stale []repository.Media
+	for _, m := range s.media {
+		if m.Status == repository.MediaStatusPendingUpload && m.UploadURLExpiresAt.Before(cutoff) {
+			stale = append(stale, m)
+		}
+	}
+	slices.SortFunc(stale, func(a, b repository.Media) int {
+		if c := a.UploadURLExpiresAt.Compare(b.UploadURLExpiresAt); c != 0 {
+			return c
+		}
+		return strings.Compare(a.ID, b.ID)
+	})
+	if len(stale) > limit {
+		stale = stale[:limit]
+	}
+	var ids []string
+	for _, m := range stale {
+		next, err := repository.ApplyTransition(m, repository.MediaTransition{
+			MediaID: m.ID, From: repository.MediaStatusPendingUpload, To: repository.MediaStatusFailed,
+			FailureReason: repository.FailureReasonUploadExpired, At: at,
+		})
+		if err != nil {
+			return ids, err
+		}
+		s.media[m.ID] = next
+		ids = append(ids, m.ID)
+	}
+	return ids, nil
 }

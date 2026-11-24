@@ -240,10 +240,14 @@ func (s *UploadService) CreateUpload(ctx context.Context, p *auth.Principal, req
 		}
 		// The per-owner cap is checked atomically with the insert by the
 		// shared metadata store.
+		created := s.now()
 		m, err = s.writer.CreatePendingUpload(ctx, repository.Media{
 			ID: id, OwnerID: p.Subject, Title: req.Title, Description: req.Description,
-			Status: repository.MediaStatusPendingUpload, CreatedAt: s.now(),
+			Status: repository.MediaStatusPendingUpload, CreatedAt: created,
 			UploadContentType: req.ContentType, UploadSizeBytes: req.SizeBytes,
+			// Expected expiry of the first URL; raised to the exact value
+			// by issue() once the URL is signed.
+			UploadURLExpiresAt: created.Add(s.policy.URLTTL()),
 		}, s.maxPending)
 		switch {
 		case err == nil:
@@ -260,11 +264,12 @@ func (s *UploadService) CreateUpload(ctx context.Context, p *auth.Principal, req
 		break
 	}
 
-	ticket, err := s.presign(ctx, m)
+	ticket, err := s.issue(ctx, m)
 	if err != nil {
 		s.markPresignFailed(ctx, p, m.ID)
 		return UploadResult{}, err // the presign error stays the primary error
 	}
+	m.UploadURLExpiresAt = repository.NormalizeTime(ticket.ExpiresAt)
 	s.logger.InfoContext(ctx, "upload created",
 		slog.String("subject", p.Subject), slog.String("media_id", m.ID),
 		slog.String("content_type", m.UploadContentType), slog.Int64("size_bytes", m.UploadSizeBytes),
@@ -282,7 +287,32 @@ func (s *UploadService) IssueUploadURL(ctx context.Context, p *auth.Principal, m
 	if m.Status != repository.MediaStatusPendingUpload {
 		return UploadTicket{}, ErrNotPendingUpload
 	}
-	return s.presign(ctx, m)
+	return s.issue(ctx, m)
+}
+
+// issue presigns an upload for m and persists the URL's expiry before
+// returning it, so stale-upload cleanup never fails a record while a URL
+// issued for it is still valid. If the media stopped being pending (for
+// example cleanup expired it meanwhile), no URL is returned.
+func (s *UploadService) issue(ctx context.Context, m repository.Media) (UploadTicket, error) {
+	ticket, err := s.presign(ctx, m)
+	if err != nil {
+		return UploadTicket{}, err
+	}
+	switch err := s.writer.RecordUploadURL(ctx, m.ID, ticket.ExpiresAt); {
+	case err == nil:
+		return ticket, nil
+	case errors.Is(err, repository.ErrStatusConflict):
+		return UploadTicket{}, ErrNotPendingUpload
+	case errors.Is(err, repository.ErrNotFound):
+		return UploadTicket{}, ErrNotFound
+	case ctx.Err() != nil:
+		return UploadTicket{}, ctx.Err()
+	default:
+		s.logger.ErrorContext(ctx, "could not record upload URL expiry",
+			slog.String("operation", "record_url"), slog.String("media_id", m.ID), slog.String("error_category", errorCategory(err)))
+		return UploadTicket{}, ErrUploadUnavailable
+	}
 }
 
 // CompleteUpload verifies the uploaded source object and moves the media

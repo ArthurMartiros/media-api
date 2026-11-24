@@ -42,7 +42,8 @@ func UploadContentTypes() []string { return slices.Clone(uploadContentTypes) }
 var s3Vars = []string{
 	"S3_BUCKET", "S3_REGION", "S3_UPLOAD_PREFIX", "S3_UPLOAD_URL_TTL_SECONDS",
 	"S3_UPLOAD_MAX_BYTES", "S3_UPLOAD_CONTENT_TYPES", "S3_ENDPOINT_URL", "S3_EXPECTED_BUCKET_OWNER",
-	"S3_MAX_PENDING_UPLOADS",
+	"S3_MAX_PENDING_UPLOADS", "S3_PENDING_UPLOAD_GRACE_SECONDS", "S3_PENDING_CLEANUP_INTERVAL_SECONDS",
+	"S3_PENDING_CLEANUP_BATCH_SIZE",
 }
 
 // ObjectStoreConfig selects and configures object storage for media
@@ -84,7 +85,25 @@ type S3Config struct {
 	// awaiting an upload at the same time. It is enforced atomically by the
 	// metadata repository, which is shared by all replicas (PostgreSQL).
 	MaxPendingUploads int
+	// PendingUploadGrace is how long after its latest upload URL expired a
+	// pending upload is kept before cleanup fails it ("upload_expired"). It
+	// covers uploads that started just before the URL expired and the
+	// completion call that follows.
+	PendingUploadGrace time.Duration
+	// PendingCleanupInterval is how often each replica runs cleanup, and
+	// PendingCleanupBatchSize how many records one cleanup batch handles.
+	PendingCleanupInterval  time.Duration
+	PendingCleanupBatchSize int
 }
+
+// Stale pending-upload cleanup bounds.
+const (
+	DefaultPendingUploadGrace      = 12 * time.Hour
+	MinPendingUploadGrace          = time.Hour
+	MaxPendingUploadGrace          = 7 * 24 * time.Hour
+	DefaultPendingCleanupInterval  = 5 * time.Minute
+	DefaultPendingCleanupBatchSize = 100
+)
 
 // Pending-upload cap bounds.
 const (
@@ -103,6 +122,10 @@ func parseObjectStore(p *parser, awsRegion string) ObjectStoreConfig {
 		EndpointURL:         p.str("S3_ENDPOINT_URL", ""),
 		ExpectedBucketOwner: p.str("S3_EXPECTED_BUCKET_OWNER", ""),
 		MaxPendingUploads:   p.integer("S3_MAX_PENDING_UPLOADS", DefaultMaxPendingUploads),
+
+		PendingUploadGrace:      p.seconds("S3_PENDING_UPLOAD_GRACE_SECONDS", int(DefaultPendingUploadGrace.Seconds())),
+		PendingCleanupInterval:  p.seconds("S3_PENDING_CLEANUP_INTERVAL_SECONDS", int(DefaultPendingCleanupInterval.Seconds())),
+		PendingCleanupBatchSize: p.integer("S3_PENDING_CLEANUP_BATCH_SIZE", DefaultPendingCleanupBatchSize),
 	}
 	for i, ct := range s3.AllowedContentTypes {
 		s3.AllowedContentTypes[i] = strings.ToLower(ct)
@@ -186,6 +209,14 @@ func validateObjectStore(c ObjectStoreConfig, env Environment, storageDriver, me
 
 	if s.MaxPendingUploads < 1 || s.MaxPendingUploads > MaxMaxPendingUploads {
 		add("S3_MAX_PENDING_UPLOADS must be between 1 and %d", MaxMaxPendingUploads)
+	}
+	checkRange(errs, "S3_PENDING_UPLOAD_GRACE_SECONDS", s.PendingUploadGrace, MinPendingUploadGrace, MaxPendingUploadGrace)
+	if s.PendingUploadGrace < s.UploadURLTTL {
+		add("S3_PENDING_UPLOAD_GRACE_SECONDS must not be shorter than S3_UPLOAD_URL_TTL_SECONDS")
+	}
+	checkRange(errs, "S3_PENDING_CLEANUP_INTERVAL_SECONDS", s.PendingCleanupInterval, time.Minute, time.Hour)
+	if s.PendingCleanupBatchSize < 1 || s.PendingCleanupBatchSize > 1000 {
+		add("S3_PENDING_CLEANUP_BATCH_SIZE must be between 1 and 1000")
 	}
 	// Upload state (and the pending-upload cap) must be shared by every
 	// replica and survive restarts; the memory driver offers neither.

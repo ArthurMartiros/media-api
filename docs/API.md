@@ -88,7 +88,7 @@ The request-rate limits are per process; see [SECURITY.md](SECURITY.md#residual-
 
 Uploads are **disabled by default** (`OBJECT_STORE_DRIVER=none`). When disabled, `POST /v1/media` returns `405` and the two other upload routes `404`. When enabled, every upload route requires a valid bearer token, and all three responses carry `Cache-Control: no-store`.
 
-Lifecycle: `POST /v1/media` creates the media in `pending_upload` and returns a presigned upload ticket. The client `PUT`s the file directly to object storage with that ticket, then calls `complete`, which verifies the stored object and moves the media to `uploaded`. Processing to `ready` is a later step; until then the media is listed and readable but not playable (`409 conflict` on playback).
+Lifecycle: `POST /v1/media` creates the media in `pending_upload` and returns a presigned upload ticket. **Abandoned uploads expire:** once the latest ticket issued for a pending upload expired more than `S3_PENDING_UPLOAD_GRACE_SECONDS` ago (default 12 hours), background cleanup moves it to `failed` with reason `upload_expired`. That frees the owner's pending-upload slot; afterwards `upload-url` and `complete` return `409 invalid_state`, and the upload must be created again. Renewing the ticket pushes the expiry back. The client `PUT`s the file directly to object storage with that ticket, then calls `complete`, which verifies the stored object and moves the media to `uploaded`. Processing to `ready` is a later step; until then the media is listed and readable but not playable (`409 conflict` on playback).
 
 Clients never send storage keys, buckets or object metadata: the object key is derived on the server from the media ID, and any extra JSON field is rejected.
 
@@ -149,7 +149,7 @@ await fetch(data.upload.uploadUrl, { method: data.upload.method, headers: data.u
 
 ### `POST /v1/media/{mediaID}/upload-url`
 
-Issues a fresh ticket for media that is still `pending_upload`, for example after the previous one expired. Owner only. Body: empty or `{}`.
+Issues a fresh ticket for media that is still `pending_upload`, for example after the previous one expired. Owner only. Body: empty or `{}`. The new ticket's expiry is recorded before it is returned, which also postpones expiry of the pending upload (see Lifecycle above); if cleanup expired the upload in the meantime, no ticket is returned (`409 invalid_state`).
 
 `200`: `{"data": {"mediaId": "vid-…", "upload": { …ticket… }}}`
 

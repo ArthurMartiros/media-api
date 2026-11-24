@@ -264,6 +264,14 @@ func TestObjectStoreRejectsInvalidConfiguration(t *testing.T) {
 		{"pending cap zero", "S3_MAX_PENDING_UPLOADS must be between 1 and 1000", prodEnv, prodS3(map[string]string{"S3_MAX_PENDING_UPLOADS": "0"})},
 		{"pending cap too large", "S3_MAX_PENDING_UPLOADS must be between 1 and 1000", prodEnv, prodS3(map[string]string{"S3_MAX_PENDING_UPLOADS": "1001"})},
 		{"pending cap not a number", "S3_MAX_PENDING_UPLOADS must be an integer", prodEnv, prodS3(map[string]string{"S3_MAX_PENDING_UPLOADS": "ten"})},
+		{"grace below 1 hour", "S3_PENDING_UPLOAD_GRACE_SECONDS must be between 3600 and 604800 seconds", prodEnv, prodS3(map[string]string{"S3_PENDING_UPLOAD_GRACE_SECONDS": "3599"})},
+		{"grace above 7 days", "S3_PENDING_UPLOAD_GRACE_SECONDS must be between 3600 and 604800 seconds", prodEnv, prodS3(map[string]string{"S3_PENDING_UPLOAD_GRACE_SECONDS": "604801"})},
+		{"grace not a number", "S3_PENDING_UPLOAD_GRACE_SECONDS must be an integer", prodEnv, prodS3(map[string]string{"S3_PENDING_UPLOAD_GRACE_SECONDS": "12h"})},
+		{"cleanup interval too short", "S3_PENDING_CLEANUP_INTERVAL_SECONDS must be between 60 and 3600 seconds", prodEnv, prodS3(map[string]string{"S3_PENDING_CLEANUP_INTERVAL_SECONDS": "59"})},
+		{"cleanup interval too long", "S3_PENDING_CLEANUP_INTERVAL_SECONDS must be between 60 and 3600 seconds", prodEnv, prodS3(map[string]string{"S3_PENDING_CLEANUP_INTERVAL_SECONDS": "3601"})},
+		{"cleanup batch zero", "S3_PENDING_CLEANUP_BATCH_SIZE must be between 1 and 1000", prodEnv, prodS3(map[string]string{"S3_PENDING_CLEANUP_BATCH_SIZE": "0"})},
+		{"cleanup batch too large", "S3_PENDING_CLEANUP_BATCH_SIZE must be between 1 and 1000", prodEnv, prodS3(map[string]string{"S3_PENDING_CLEANUP_BATCH_SIZE": "1001"})},
+		{"grace without driver", "S3_PENDING_UPLOAD_GRACE_SECONDS is set but OBJECT_STORE_DRIVER is none", prodEnv, map[string]string{"S3_PENDING_UPLOAD_GRACE_SECONDS": "43200"}},
 		{"pending cap without driver", "S3_MAX_PENDING_UPLOADS is set but OBJECT_STORE_DRIVER is none", prodEnv, map[string]string{"S3_MAX_PENDING_UPLOADS": "5"}},
 		{"owner without driver", "S3_EXPECTED_BUCKET_OWNER is set but OBJECT_STORE_DRIVER is none", prodEnv, map[string]string{"S3_EXPECTED_BUCKET_OWNER": "099989192901"}},
 		{"owner missing in production", "S3_EXPECTED_BUCKET_OWNER is required when OBJECT_STORE_DRIVER=s3 and APP_ENV is production", prodEnv, prodS3(map[string]string{"S3_EXPECTED_BUCKET_OWNER": ""})},
@@ -526,5 +534,32 @@ func TestObjectStorePendingUploadCap(t *testing.T) {
 		if _, err := config.Load(testutil.Env(prodEnv, prodS3(map[string]string{"S3_MAX_PENDING_UPLOADS": v}))); err != nil {
 			t.Errorf("%s rejected: %v", v, err)
 		}
+	}
+}
+
+func TestObjectStorePendingCleanupSettings(t *testing.T) {
+	cfg, err := config.Load(testutil.Env(prodEnv, prodS3(nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := cfg.ObjectStore.S3
+	if s.PendingUploadGrace != 12*time.Hour || s.PendingCleanupInterval != 5*time.Minute || s.PendingCleanupBatchSize != 100 {
+		t.Fatalf("defaults = %v %v %d", s.PendingUploadGrace, s.PendingCleanupInterval, s.PendingCleanupBatchSize)
+	}
+	cfg, err = config.Load(testutil.Env(prodEnv, prodS3(map[string]string{
+		"S3_PENDING_UPLOAD_GRACE_SECONDS": "3600", "S3_UPLOAD_URL_TTL_SECONDS": "3600",
+		"S3_PENDING_CLEANUP_INTERVAL_SECONDS": "60", "S3_PENDING_CLEANUP_BATCH_SIZE": "1000",
+	})))
+	if err != nil || cfg.ObjectStore.S3.PendingUploadGrace != time.Hour {
+		t.Fatalf("bounds: %v", err)
+	}
+	if _, err := config.Load(testutil.Env(prodEnv, prodS3(map[string]string{"S3_PENDING_UPLOAD_GRACE_SECONDS": "604800"}))); err != nil {
+		t.Fatalf("7 days: %v", err)
+	}
+	// Never shorter than the URL lifetime, also when set programmatically.
+	cfg, _ = config.Load(testutil.Env(prodEnv, prodS3(map[string]string{"S3_UPLOAD_URL_TTL_SECONDS": "3600"})))
+	cfg.ObjectStore.S3.PendingUploadGrace = 59 * time.Minute
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "must not be shorter than S3_UPLOAD_URL_TTL_SECONDS") {
+		t.Fatalf("grace below TTL: %v", err)
 	}
 }

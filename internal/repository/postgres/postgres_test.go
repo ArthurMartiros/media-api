@@ -544,7 +544,7 @@ func TestLifecycleSchemaConstraints(t *testing.T) {
 		}
 	}
 	good := map[string]string{
-		"pending without manifest": ins("pending_upload", "", ", upload_content_type, upload_size_bytes", ", 'video/mp4', 10"),
+		"pending without manifest": ins("pending_upload", "", ", upload_content_type, upload_size_bytes, upload_url_expires_at", ", 'video/mp4', 10, now() + interval '1 hour'"),
 		"uploaded with source": ins("uploaded", "", ", source_object_key, upload_content_type, upload_size_bytes, source_version_id, source_etag, source_size_bytes, source_content_type",
 			", 'uploads/m-c/source.mp4', 'video/mp4', 10, 'v1', '\"e\"', 10, 'video/mp4'"),
 		"failed with reason":       ins("failed", "", ", failure_reason", ", 'transcode error'"),
@@ -642,7 +642,8 @@ func TestWriteErrorsDoNotEchoValues(t *testing.T) {
 	key := "uploads/secretish-value/source.mp4"
 	for _, id := range []string{"w1", "w2"} {
 		if _, err := pg.CreateMedia(ctx, repository.Media{ID: id, OwnerID: "user-alice", Title: "t",
-			Status: repository.MediaStatusPendingUpload, CreatedAt: time.Now(), UploadContentType: "video/mp4", UploadSizeBytes: 10}); err != nil {
+			Status: repository.MediaStatusPendingUpload, CreatedAt: time.Now(), UploadContentType: "video/mp4", UploadSizeBytes: 10,
+			UploadURLExpiresAt: time.Now().Add(time.Hour)}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -718,7 +719,7 @@ func TestUpgradeFromLifecycleSchema(t *testing.T) {
 		}
 	}
 	applied, err := postgres.Migrate(ctx, s.DB)
-	if err != nil || len(applied) != 1 || applied[0].Version != 3 || applied[0].Name != "upload_source_metadata" {
+	if err != nil || len(applied) < 1 || applied[0].Version != 3 || applied[0].Name != "upload_source_metadata" {
 		t.Fatalf("upgrade applied %+v: %v", applied, err)
 	}
 	store, err := postgres.Open(ctx, postgres.Options{URL: s.URL})
@@ -777,9 +778,12 @@ func TestUpgradeFromLifecycleSchema(t *testing.T) {
 func TestUploadSchemaConstraints(t *testing.T) {
 	_, s := seeded(t, memory.SampleDataset())
 	ctx := context.Background()
+	// Declared uploads get a URL expiry (required while pending, since 0004).
 	const base = `INSERT INTO media (id, owner_id, title, status, manifest_path, source_object_key, failure_reason,
-		upload_content_type, upload_size_bytes, source_version_id, source_etag, source_size_bytes, source_content_type)
-		VALUES ('m-c', 'user-alice', 't', $1, '', $2, $3, $4, $5, $6, $7, $8, $9)`
+		upload_content_type, upload_size_bytes, source_version_id, source_etag, source_size_bytes, source_content_type,
+		upload_url_expires_at)
+		VALUES ('m-c', 'user-alice', 't', $1, '', $2, $3, $4, $5, $6, $7, $8, $9,
+		        CASE WHEN $4 <> '' THEN now() + interval '1 hour' END)`
 	type row struct {
 		status, key, reason, upType string
 		upSize                      int64
@@ -854,8 +858,8 @@ func TestPendingUploadHasNoSourceConstraint(t *testing.T) {
 	_, s := seeded(t, memory.SampleDataset())
 	ctx := context.Background()
 	insert := func(extra string, args ...any) error {
-		q := `INSERT INTO media (id, owner_id, title, status, manifest_path, upload_content_type, upload_size_bytes` +
-			extra + `) VALUES ('m-p', 'user-alice', 't', 'pending_upload', '', 'video/mp4', 4096` + placeholders(len(args)) + `)`
+		q := `INSERT INTO media (id, owner_id, title, status, manifest_path, upload_content_type, upload_size_bytes, upload_url_expires_at` +
+			extra + `) VALUES ('m-p', 'user-alice', 't', 'pending_upload', '', 'video/mp4', 4096, now() + interval '1 hour'` + placeholders(len(args)) + `)`
 		_, err := s.DB.ExecContext(ctx, q, args...)
 		if err == nil {
 			_, _ = s.DB.ExecContext(ctx, `DELETE FROM media WHERE id = 'm-p'`)
@@ -885,8 +889,8 @@ func TestPendingUploadHasNoSourceConstraint(t *testing.T) {
 		}
 	}
 	// An existing pending row cannot be given a source by a direct update.
-	if _, err := s.DB.ExecContext(ctx, `INSERT INTO media (id, owner_id, title, status, manifest_path, upload_content_type, upload_size_bytes)
-		VALUES ('m-p', 'user-alice', 't', 'pending_upload', '', 'video/mp4', 4096)`); err != nil {
+	if _, err := s.DB.ExecContext(ctx, `INSERT INTO media (id, owner_id, title, status, manifest_path, upload_content_type, upload_size_bytes, upload_url_expires_at)
+		VALUES ('m-p', 'user-alice', 't', 'pending_upload', '', 'video/mp4', 4096, now() + interval '1 hour')`); err != nil {
 		t.Fatal(err)
 	}
 	_, err := s.DB.ExecContext(ctx, `UPDATE media SET source_object_key = 'uploads/m-p/source.mp4' WHERE id = 'm-p'`)
@@ -912,7 +916,7 @@ func TestImportMapsUploadFields(t *testing.T) {
 		Users: []repository.User{{ID: "u1"}},
 		Media: []repository.Media{
 			{ID: "m-pending", OwnerID: "u1", Title: "t", Status: repository.MediaStatusPendingUpload, CreatedAt: created,
-				UploadContentType: "video/webm", UploadSizeBytes: 123},
+				UploadContentType: "video/webm", UploadSizeBytes: 123, UploadURLExpiresAt: created.Add(15 * time.Minute)},
 			{ID: "m-uploaded", OwnerID: "u1", Title: "t", Status: repository.MediaStatusUploaded, CreatedAt: created,
 				SourceObjectKey: "uploads/m-uploaded/source.mov", UploadContentType: "video/quicktime", UploadSizeBytes: 456,
 				SourceVersionID: "3HL4kqtJlcpXroDTDmJ+rmSpXd3dIbrHY", SourceETag: `"9b2cf535f27731c974343645a3985328"`,
@@ -1066,5 +1070,124 @@ func TestParseAllowListRejectsOtherShapes(t *testing.T) {
 	col, values, err := parseAllowList(`CHECK ((upload_content_type = ANY (ARRAY[''::text, 'video/mp4'::text])))`)
 	if err != nil || col != "upload_content_type" || !slices.Equal(values, []string{"", "video/mp4"}) {
 		t.Fatalf("parse = %q %q %v", col, values, err)
+	}
+}
+
+// TestExpireSkipsRowsLockedByCompletion holds the row lock a completion
+// takes (SELECT ... FOR UPDATE) and checks that cleanup skips that row
+// without blocking, then expires it once the lock is released.
+func TestExpireSkipsRowsLockedByCompletion(t *testing.T) {
+	pg, s := seeded(t, memory.SampleDataset())
+	ctx := context.Background()
+	created := time.Now().Add(-48 * time.Hour)
+	for _, id := range []string{"vid-locked", "vid-free"} {
+		if _, err := pg.CreateMedia(ctx, repository.Media{ID: id, OwnerID: "user-alice", Title: "t", Status: repository.MediaStatusPendingUpload,
+			CreatedAt: created, UploadContentType: "video/mp4", UploadSizeBytes: 10, UploadURLExpiresAt: created.Add(time.Minute)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	var id string
+	if err := tx.QueryRowContext(ctx, `SELECT id FROM media WHERE id = 'vid-locked' FOR UPDATE`).Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	quick, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	ids, err := pg.ExpireStalePendingUploads(quick, time.Now(), 100, time.Now())
+	if err != nil || !reflect.DeepEqual(ids, []string{"vid-free"}) {
+		t.Fatalf("with vid-locked locked: %v %v (cleanup must skip it without blocking)", ids, err)
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	ids, err = pg.ExpireStalePendingUploads(ctx, time.Now(), 100, time.Now())
+	if err != nil || !reflect.DeepEqual(ids, []string{"vid-locked"}) {
+		t.Fatalf("after unlock: %v %v", ids, err)
+	}
+}
+
+// TestUpgradeInitialisesLegacyPendingExpiry upgrades a version-3 database
+// with an old pending upload: it gets now + 3600 s (the longest possible
+// URL lifetime), is not expired on the basis of created_at, and other rows
+// get no expiry.
+func TestUpgradeInitialisesLegacyPendingExpiry(t *testing.T) {
+	s := schemaAt(t, 3)
+	ctx := context.Background()
+	old := time.Now().Add(-30 * 24 * time.Hour)
+	for _, q := range []string{
+		`INSERT INTO users (id) VALUES ('u1')`,
+		`INSERT INTO media (id, owner_id, title, status, manifest_path, created_at, upload_content_type, upload_size_bytes)
+		 VALUES ('m-legacy-pending', 'u1', 't', 'pending_upload', '', $1, 'video/mp4', 10)`,
+		`INSERT INTO media (id, owner_id, title, status, manifest_path, created_at, published_at)
+		 VALUES ('m-legacy-ready', 'u1', 't', 'ready', 'master.m3u8', $1, $1)`,
+	} {
+		var args []any
+		if strings.Contains(q, "$1") {
+			args = append(args, old)
+		}
+		if _, err := s.DB.ExecContext(ctx, q, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	before := time.Now()
+	applied, err := postgres.Migrate(ctx, s.DB)
+	if err != nil || len(applied) != 1 || applied[0].Version != 4 {
+		t.Fatalf("upgrade: %+v %v", applied, err)
+	}
+	store, err := postgres.Open(ctx, postgres.Options{URL: s.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	m, err := store.GetMedia(ctx, "m-legacy-pending")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lo, hi := before.Add(time.Hour-time.Minute), time.Now().Add(time.Hour+time.Minute); m.UploadURLExpiresAt.Before(lo) || m.UploadURLExpiresAt.After(hi) {
+		t.Fatalf("legacy pending expiry = %v, want about now + 1h", m.UploadURLExpiresAt)
+	}
+	if r, _ := store.GetMedia(ctx, "m-legacy-ready"); !r.UploadURLExpiresAt.IsZero() {
+		t.Fatalf("non-pending row got an expiry: %v", r.UploadURLExpiresAt)
+	}
+	// Neither "now" nor the default 12-hour grace expires it.
+	for _, cutoff := range []time.Time{time.Now(), time.Now().Add(-12 * time.Hour)} {
+		if ids, err := store.ExpireStalePendingUploads(ctx, cutoff, 100, time.Now()); err != nil || len(ids) != 0 {
+			t.Fatalf("legacy pending upload expired at cutoff %v: %v %v", cutoff, ids, err)
+		}
+	}
+}
+
+func TestUploadURLExpiryConstraints(t *testing.T) {
+	_, s := seeded(t, memory.SampleDataset())
+	ctx := context.Background()
+	for name, q := range map[string]string{
+		"pending without expiry": `INSERT INTO media (id, owner_id, title, status, manifest_path, upload_content_type, upload_size_bytes)
+			VALUES ('m-e', 'user-alice', 't', 'pending_upload', '', 'video/mp4', 10)`,
+		"expiry not after creation": `INSERT INTO media (id, owner_id, title, status, manifest_path, upload_content_type, upload_size_bytes, created_at, upload_url_expires_at)
+			VALUES ('m-e', 'user-alice', 't', 'pending_upload', '', 'video/mp4', 10, now(), now() - interval '1 second')`,
+		"expiry without declaration": `INSERT INTO media (id, owner_id, title, status, manifest_path, published_at, upload_url_expires_at)
+			VALUES ('m-e', 'user-alice', 't', 'ready', 'master.m3u8', now(), now() + interval '1 hour')`,
+	} {
+		if _, err := s.DB.ExecContext(ctx, q); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}
+
+func TestCleanupDatabaseErrors(t *testing.T) {
+	pg, _ := seeded(t, memory.SampleDataset())
+	if err := pg.Close(); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if _, err := pg.ExpireStalePendingUploads(ctx, time.Now(), 10, time.Now()); err == nil || errors.Is(err, repository.ErrNotFound) {
+		t.Errorf("expire on a closed database: %v", err)
+	}
+	if err := pg.RecordUploadURL(ctx, "vid-alice-001", time.Now()); err == nil || errors.Is(err, repository.ErrNotFound) || errors.Is(err, repository.ErrStatusConflict) {
+		t.Errorf("record on a closed database: %v", err)
 	}
 }

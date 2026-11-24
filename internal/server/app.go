@@ -177,6 +177,12 @@ func Build(ctx context.Context, cfg *config.Config, logger *slog.Logger, ov Over
 		Now:    now,
 	}
 
+	if uploads != nil {
+		if err := startPendingUploadCleaner(ctx, app, cfg, logger, store, now); err != nil {
+			return nil, err
+		}
+	}
+
 	app.Handler = NewRouter(RouterOptions{
 		Handlers:          h,
 		Verifier:          verifier,
@@ -222,6 +228,36 @@ func newUploadService(ctx context.Context, cfg *config.Config, logger *slog.Logg
 	}
 	logger.Info("uploads enabled", slog.Int("max_pending_uploads", cfg.ObjectStore.S3.MaxPendingUploads))
 	return svc, nil
+}
+
+// startPendingUploadCleaner runs stale pending-upload cleanup in the
+// background for the life of ctx (the process). App.Close stops it and
+// waits for it before the repository closes.
+func startPendingUploadCleaner(ctx context.Context, app *App, cfg *config.Config, logger *slog.Logger,
+	store repository.Store, now func() time.Time) error {
+	writer, ok := store.(repository.MediaWriter)
+	if !ok {
+		return errors.New("uploads are enabled but the configured storage cannot write media")
+	}
+	cleaner, err := media.NewPendingUploadCleaner(cfg, media.CleanerDeps{Writer: writer, Logger: logger, Now: now})
+	if err != nil {
+		return fmt.Errorf("pending-upload cleanup: %w", err)
+	}
+	cctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		cleaner.Run(cctx)
+	}()
+	app.closers = append(app.closers, func() error {
+		cancel()
+		<-done
+		return nil
+	})
+	logger.Info("pending-upload cleanup started",
+		slog.Duration("interval", cfg.ObjectStore.S3.PendingCleanupInterval),
+		slog.Duration("grace", cfg.ObjectStore.S3.PendingUploadGrace))
+	return nil
 }
 
 // newStore constructs the repository selected by APP_STORAGE_DRIVER. Config

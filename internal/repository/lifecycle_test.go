@@ -133,7 +133,7 @@ func TestTransitionValidate(t *testing.T) {
 
 func pendingMedia() repository.Media {
 	return repository.Media{ID: "m1", OwnerID: "u1", Title: "T", Status: P, CreatedAt: at.Add(-time.Hour),
-		UploadContentType: "video/mp4", UploadSizeBytes: 4096}
+		UploadContentType: "video/mp4", UploadSizeBytes: 4096, UploadURLExpiresAt: at}
 }
 
 // verified fills a pending_upload → uploaded transition with metadata that
@@ -329,16 +329,16 @@ func TestNewPendingMedia(t *testing.T) {
 
 func TestWithLegacyDefaults(t *testing.T) {
 	created := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-	r := repository.WithLegacyDefaults(repository.Media{Status: R, CreatedAt: created})
+	r := repository.WithLegacyDefaults(repository.Media{Status: R, CreatedAt: created}, at)
 	if !r.PublishedAt.Equal(created) {
 		t.Fatalf("ready: %+v", r)
 	}
 	later := created.Add(time.Hour)
-	if r := repository.WithLegacyDefaults(repository.Media{Status: R, CreatedAt: created, PublishedAt: later}); !r.PublishedAt.Equal(later) {
+	if r := repository.WithLegacyDefaults(repository.Media{Status: R, CreatedAt: created, PublishedAt: later}, at); !r.PublishedAt.Equal(later) {
 		t.Fatal("explicit publication time overwritten")
 	}
 	for _, s := range []repository.MediaStatus{P, U, PR, F, D} {
-		if r := repository.WithLegacyDefaults(repository.Media{Status: s, CreatedAt: created}); !r.PublishedAt.IsZero() {
+		if r := repository.WithLegacyDefaults(repository.Media{Status: s, CreatedAt: created}, at); !r.PublishedAt.IsZero() {
 			t.Errorf("%s got a publication time", s)
 		}
 	}
@@ -397,5 +397,44 @@ func TestPendingUploadHasNoSource(t *testing.T) {
 	legacy := repository.Media{ID: "m", OwnerID: "u", Title: "t", Status: PR, SourceObjectKey: "uploads/m/source.mp4"}
 	if err := repository.ValidateMedia(legacy); err != nil {
 		t.Errorf("legacy processing media rejected: %v", err)
+	}
+}
+
+// TestPendingUploadURLExpiry pins the URL-expiry rules: required while
+// pending, only for declared uploads, after creation, and defaulted
+// conservatively for legacy records.
+func TestPendingUploadURLExpiry(t *testing.T) {
+	missing := pendingMedia()
+	missing.UploadURLExpiresAt = time.Time{}
+	if err := repository.ValidateMedia(missing); !errors.Is(err, repository.ErrInvalidMedia) {
+		t.Errorf("pending without URL expiry: %v", err)
+	}
+	early := pendingMedia()
+	early.UploadURLExpiresAt = early.CreatedAt
+	if err := repository.ValidateMedia(early); !errors.Is(err, repository.ErrInvalidMedia) {
+		t.Errorf("URL expiry not after creation: %v", err)
+	}
+	undeclared := repository.Media{ID: "m", OwnerID: "u", Title: "t", Status: PR, ManifestPath: "master.m3u8", CreatedAt: at, UploadURLExpiresAt: at.Add(time.Hour)}
+	if err := repository.ValidateMedia(undeclared); !errors.Is(err, repository.ErrInvalidMedia) {
+		t.Errorf("URL expiry without declaration: %v", err)
+	}
+	// Kept after the media leaves pending.
+	failed := pendingMedia()
+	failed.Status, failed.FailureReason = F, repository.FailureReasonUploadExpired
+	if err := repository.ValidateMedia(failed); err != nil {
+		t.Errorf("failed upload keeping its URL expiry: %v", err)
+	}
+	if _, err := repository.NewPendingMedia(missing); !errors.Is(err, repository.ErrInvalidMedia) {
+		t.Errorf("creation without URL expiry: %v", err)
+	}
+	// Legacy pending records: now + the longest possible URL lifetime, never
+	// derived from created_at.
+	legacy := repository.Media{Status: P, CreatedAt: at.Add(-30 * 24 * time.Hour)}
+	if got := repository.WithLegacyDefaults(legacy, at).UploadURLExpiresAt; !got.Equal(at.Add(repository.LegacyUploadURLLifetime)) {
+		t.Errorf("legacy default = %v", got)
+	}
+	kept := pendingMedia()
+	if got := repository.WithLegacyDefaults(kept, at.Add(time.Hour)).UploadURLExpiresAt; !got.Equal(kept.UploadURLExpiresAt) {
+		t.Errorf("recorded expiry overwritten: %v", got)
 	}
 }

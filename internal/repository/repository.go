@@ -33,6 +33,14 @@ var (
 	ErrPendingUploadLimit = errors.New("pending upload limit reached")
 )
 
+// FailureReasonUploadExpired is the failure reason recorded when a pending
+// upload is expired by cleanup. It is stable: clients and operators may
+// match on it.
+const FailureReasonUploadExpired = "upload_expired"
+
+// MaxExpireBatch bounds one ExpireStalePendingUploads call.
+const MaxExpireBatch = 1000
+
 // User is an application user, keyed by the identity provider's subject.
 type User struct {
 	ID          string `json:"id"`
@@ -110,6 +118,11 @@ type Media struct {
 	// are empty for media that predates it.
 	UploadContentType string `json:"uploadContentType,omitempty"`
 	UploadSizeBytes   int64  `json:"uploadSizeBytes,omitempty"`
+	// UploadURLExpiresAt is when the latest upload URL issued for this
+	// media expires. It is set on creation, only ever moves later
+	// (RecordUploadURL) and is required while the media is pending_upload;
+	// stale-upload cleanup is based on it. Internal: never exposed.
+	UploadURLExpiresAt time.Time `json:"uploadUrlExpiresAt,omitzero"`
 
 	// The Source* fields describe the stored object exactly as the store
 	// reported it when the upload was verified (pending_upload → uploaded).
@@ -172,6 +185,18 @@ type MediaWriter interface {
 	// The check and the insert are one atomic step, also across processes
 	// sharing the same database, so concurrent requests cannot exceed limit.
 	CreatePendingUpload(ctx context.Context, m Media, limit int) (Media, error)
+	// RecordUploadURL raises the recorded expiry of mediaID's latest upload
+	// URL to expiresAt (never lowers it). It succeeds only while the media
+	// is pending_upload and returns ErrNotFound or ErrStatusConflict
+	// otherwise. A URL must not be handed out unless this succeeded.
+	RecordUploadURL(ctx context.Context, mediaID string, expiresAt time.Time) error
+	// ExpireStalePendingUploads moves at most limit (1..MaxExpireBatch)
+	// pending uploads whose latest URL expired before cutoff to failed with
+	// FailureReasonUploadExpired, oldest first, and returns their IDs.
+	// Records locked by another transaction (for example a completion in
+	// progress) are skipped, and concurrent callers never expire the same
+	// record twice.
+	ExpireStalePendingUploads(ctx context.Context, cutoff time.Time, limit int, at time.Time) ([]string, error)
 	// TransitionMedia atomically moves a media item from t.From to t.To and
 	// returns the updated record. It fails with ErrNotFound,
 	// ErrStatusConflict (the stored status is not t.From),

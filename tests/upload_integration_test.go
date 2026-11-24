@@ -351,3 +351,19 @@ func TestPlaybackUnaffectedByUploads(t *testing.T) {
 		t.Fatalf("list with uploads enabled: %d", resp.StatusCode)
 	}
 }
+
+// TestPendingUploadCleanupLifecycle checks the cleaner is started with
+// uploads and stopped by App.Close (newAppLogging closes the app at test
+// end; a cleaner that did not stop would hang it).
+func TestPendingUploadCleanupLifecycle(t *testing.T) {
+	u := newUploadApp(t)
+	if !strings.Contains(u.logs.String(), `"msg":"pending-upload cleanup started"`) {
+		t.Fatalf("cleanup not started:\n%s", u.logs.String())
+	}
+	// Without uploads there is no cleaner.
+	logs := &lockedBuffer{}
+	newAppLogging(t, nil, server.Overrides{}, logs)
+	if strings.Contains(logs.String(), "pending-upload cleanup") {
+		t.Fatal("cleanup started with uploads disabled")
+	}
+}

@@ -11,6 +11,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -178,7 +179,8 @@ func (s *Store) GetUser(ctx context.Context, id string) (repository.User, error)
 const mediaColumns = `id, owner_id, title, description, duration_seconds, status, manifest_path, created_at,
        source_object_key, published_at, failure_reason,
        upload_content_type, upload_size_bytes,
-       source_version_id, source_etag, source_size_bytes, source_content_type`
+       source_version_id, source_etag, source_size_bytes, source_content_type,
+       upload_url_expires_at`
 
 // rowScanner is satisfied by *sql.Row and *sql.Rows.
 type rowScanner interface{ Scan(dest ...any) error }
@@ -189,11 +191,13 @@ func scanMedia(r rowScanner) (repository.Media, error) {
 		status    string
 		sourceKey sql.NullString
 		published sql.NullTime
+		urlExpiry sql.NullTime
 	)
 	err := r.Scan(&m.ID, &m.OwnerID, &m.Title, &m.Description, &m.DurationSeconds, &status, &m.ManifestPath, &m.CreatedAt,
 		&sourceKey, &published, &m.FailureReason,
 		&m.UploadContentType, &m.UploadSizeBytes,
-		&m.SourceVersionID, &m.SourceETag, &m.SourceSizeBytes, &m.SourceContentType)
+		&m.SourceVersionID, &m.SourceETag, &m.SourceSizeBytes, &m.SourceContentType,
+		&urlExpiry)
 	if err != nil {
 		return repository.Media{}, err
 	}
@@ -202,6 +206,9 @@ func scanMedia(r rowScanner) (repository.Media, error) {
 	m.SourceObjectKey = sourceKey.String
 	if published.Valid {
 		m.PublishedAt = published.Time.UTC()
+	}
+	if urlExpiry.Valid {
+		m.UploadURLExpiresAt = urlExpiry.Time.UTC()
 	}
 	return m, nil
 }
@@ -289,6 +296,85 @@ func (s *Store) CreatePendingUpload(ctx context.Context, m repository.Media, lim
 	return m, nil
 }
 
+// RecordUploadURL implements repository.MediaWriter. The update is
+// conditional on the media still being pending, and GREATEST keeps the
+// recorded expiry from moving earlier when renewals race.
+func (s *Store) RecordUploadURL(ctx context.Context, mediaID string, expiresAt time.Time) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if expiresAt.IsZero() {
+		return fmt.Errorf("%w: upload URL expiry is required", repository.ErrInvalidMedia)
+	}
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE media SET upload_url_expires_at = GREATEST(upload_url_expires_at, $2)
+		  WHERE id = $1 AND status = 'pending_upload'`,
+		mediaID, repository.NormalizeTime(expiresAt))
+	if err != nil {
+		return mapWriteErr("record upload URL", err)
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return mapErr("record upload URL", err)
+	} else if n == 1 {
+		return nil
+	}
+	// Nothing updated: report whether the media is missing or moved on.
+	var status string
+	switch err := s.db.QueryRowContext(ctx, `SELECT status FROM media WHERE id = $1`, mediaID).Scan(&status); {
+	case errors.Is(err, sql.ErrNoRows):
+		return repository.ErrNotFound
+	case err != nil:
+		return mapErr("record upload URL", err)
+	}
+	return fmt.Errorf("%w: media is %s", repository.ErrStatusConflict, status)
+}
+
+// expireStaleSQL fails up to $2 pending uploads whose latest URL expired
+// before $1, oldest first, in one statement. FOR UPDATE SKIP LOCKED makes
+// concurrent cleaners (on any replica) take disjoint rows and skip rows a
+// completion currently holds; the outer status predicate re-checks each row
+// after locking.
+const expireStaleSQL = `
+WITH stale AS (
+  SELECT id FROM media
+   WHERE status = 'pending_upload' AND upload_url_expires_at < $1
+   ORDER BY upload_url_expires_at, id
+   LIMIT $2
+   FOR UPDATE SKIP LOCKED)
+UPDATE media m
+   SET status = 'failed', failure_reason = $3, updated_at = $4
+  FROM stale
+ WHERE m.id = stale.id AND m.status = 'pending_upload'
+RETURNING m.id`
+
+// ExpireStalePendingUploads implements repository.MediaWriter.
+func (s *Store) ExpireStalePendingUploads(ctx context.Context, cutoff time.Time, limit int, at time.Time) ([]string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if limit < 1 || limit > repository.MaxExpireBatch {
+		return nil, fmt.Errorf("%w: batch size must be between 1 and %d", repository.ErrInvalidMedia, repository.MaxExpireBatch)
+	}
+	rows, err := s.db.QueryContext(ctx, expireStaleSQL, cutoff.UTC(), limit, repository.FailureReasonUploadExpired, repository.NormalizeTime(at))
+	if err != nil {
+		return nil, mapWriteErr("expire stale pending uploads", err)
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, mapErr("expire stale pending uploads", err)
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, mapErr("expire stale pending uploads", err)
+	}
+	slices.Sort(ids)
+	return ids, nil
+}
+
 type execer interface {
 	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
 }
@@ -296,10 +382,10 @@ type execer interface {
 func insertMedia(ctx context.Context, db execer, m repository.Media) error {
 	_, err := db.ExecContext(ctx,
 		`INSERT INTO media (id, owner_id, title, description, duration_seconds, status, manifest_path, created_at, updated_at,
-		                    upload_content_type, upload_size_bytes)
-		 VALUES ($1, $2, $3, $4, $5, $6, '', $7, $7, $8, $9)`,
+		                    upload_content_type, upload_size_bytes, upload_url_expires_at)
+		 VALUES ($1, $2, $3, $4, $5, $6, '', $7, $7, $8, $9, $10)`,
 		m.ID, m.OwnerID, m.Title, m.Description, m.DurationSeconds, string(m.Status), m.CreatedAt,
-		m.UploadContentType, m.UploadSizeBytes)
+		m.UploadContentType, m.UploadSizeBytes, nullTime(m.UploadURLExpiresAt))
 	if err != nil {
 		return mapWriteErr("create media", err)
 	}

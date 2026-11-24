@@ -102,6 +102,10 @@ type fixtureOpts struct {
 	// sharedPending seeds sharedPendingID: alice's pending upload, shared
 	// with bob through a grant.
 	sharedPending bool
+	// clock replaces the fixed test time for the service and the fake.
+	clock func() time.Time
+	// cfg overrides configuration values.
+	cfg map[string]string
 }
 
 const sharedPendingID = "vid-pend-001"
@@ -111,11 +115,16 @@ func newUploadFixture(t *testing.T, o fixtureOpts) *uploadFixture {
 	if o.env == "" {
 		o.env = "dev"
 	}
-	cfg := uploadConfig(t, o.env, nil)
+	cfg := uploadConfig(t, o.env, o.cfg)
+	clock := o.clock
+	if clock == nil {
+		clock = func() time.Time { return now }
+	}
 	ds := memory.SampleDataset()
 	if o.sharedPending {
 		ds.Media = append(ds.Media, repository.Media{ID: sharedPendingID, OwnerID: "user-alice", Title: "Shared pending",
-			Status: repository.MediaStatusPendingUpload, CreatedAt: now, UploadContentType: "video/mp4", UploadSizeBytes: 4096})
+			Status: repository.MediaStatusPendingUpload, CreatedAt: now, UploadContentType: "video/mp4", UploadSizeBytes: 4096,
+			UploadURLExpiresAt: now.Add(15 * time.Minute)})
 		ds.Grants = append(ds.Grants, repository.Grant{UserID: "user-bob", MediaID: sharedPendingID})
 	}
 	repo, err := memory.New(ds)
@@ -127,7 +136,7 @@ func newUploadFixture(t *testing.T, o fixtureOpts) *uploadFixture {
 		t.Fatal(err)
 	}
 	f := &uploadFixture{repo: repo, cfg: cfg, logs: &bytes.Buffer{}, ids: o.ids,
-		store: &hookStore{Fake: objectstoretest.New(policy, func() time.Time { return now })}}
+		store: &hookStore{Fake: objectstoretest.New(policy, clock)}}
 	if f.ids == nil {
 		for i := 1; i <= 50; i++ {
 			f.ids = append(f.ids, fmt.Sprintf("vid-up-%03d", i))
@@ -140,7 +149,7 @@ func newUploadFixture(t *testing.T, o fixtureOpts) *uploadFixture {
 	f.svc, err = media.NewUploadService(cfg, media.UploadDeps{
 		Media: repo, Writer: writer, Authz: authorization.NewService(repo, repo, func() time.Time { return now }),
 		Store: f.store, Logger: slog.New(slog.NewJSONHandler(&syncWriter{w: f.logs}, &slog.HandlerOptions{Level: slog.LevelDebug})),
-		Now: func() time.Time { return now }, HeadTimeout: o.headTimeout,
+		Now: clock, HeadTimeout: o.headTimeout,
 		NewID: func() (string, error) {
 			i := int(f.idNext.Add(1)) - 1
 			if i >= len(f.ids) {

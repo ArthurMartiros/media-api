@@ -223,6 +223,7 @@ func NewPendingMedia(m Media) (Media, error) {
 		return Media{}, fmt.Errorf("%w: creation time is required", ErrInvalidMedia)
 	}
 	m.CreatedAt = NormalizeTime(m.CreatedAt)
+	m.UploadURLExpiresAt = NormalizeTime(m.UploadURLExpiresAt)
 	if err := ValidateMedia(m); err != nil {
 		return Media{}, err
 	}
@@ -290,6 +291,10 @@ func ValidateMedia(m Media) error {
 		return bad("declared upload size is out of range")
 	case m.Status == MediaStatusPendingUpload && m.UploadContentType == "":
 		return bad("pending uploads require a declared content type and size")
+	case m.Status == MediaStatusPendingUpload && m.UploadURLExpiresAt.IsZero():
+		return bad("pending uploads require the expiry of their latest upload URL")
+	case !m.UploadURLExpiresAt.IsZero() && (m.UploadContentType == "" || !m.UploadURLExpiresAt.After(m.CreatedAt)):
+		return bad("an upload URL expiry requires a declared upload and must be after creation")
 	case m.Status == MediaStatusPendingUpload && (m.SourceObjectKey != "" || m.SourceVersionID != "" ||
 		m.SourceETag != "" || m.SourceSizeBytes != 0 || m.SourceContentType != ""):
 		// Nothing has been uploaded or verified yet: the key and the
@@ -371,13 +376,22 @@ func NormalizeTime(t time.Time) time.Time {
 	return t.UTC().Truncate(time.Microsecond)
 }
 
+// LegacyUploadURLLifetime is the longest possible upload URL lifetime
+// (S3_UPLOAD_URL_TTL_SECONDS maximum). Pending uploads without a recorded
+// URL expiry are treated as having a URL valid this long from load or
+// migration time (migration 0004 does the same).
+const LegacyUploadURLLifetime = time.Hour
+
 // WithLegacyDefaults fills lifecycle fields that datasets written before
-// the publishing lifecycle existed do not carry: ready media is treated as
-// published when it was created. Migration 0002 backfills existing rows the
-// same way.
-func WithLegacyDefaults(m Media) Media {
+// they existed do not carry: ready media is treated as published when it
+// was created, and a pending upload without a URL expiry gets the
+// conservative now + LegacyUploadURLLifetime.
+func WithLegacyDefaults(m Media, now time.Time) Media {
 	if m.Status == MediaStatusReady && m.PublishedAt.IsZero() {
 		m.PublishedAt = m.CreatedAt
+	}
+	if m.Status == MediaStatusPendingUpload && m.UploadURLExpiresAt.IsZero() {
+		m.UploadURLExpiresAt = now.Add(LegacyUploadURLLifetime)
 	}
 	return m
 }
