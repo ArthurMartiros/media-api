@@ -14,7 +14,7 @@ flowchart LR
     CF -- "OAC" --> S3[(S3 media-ops-platform-dev-099989192901<br/>private)]
 ```
 
-The application holds **no AWS permissions for S3**. Its only privileged inputs are the CloudFront signing private key and public key ID.
+For playback the application holds **no AWS permissions for S3**; its only privileged inputs are the CloudFront signing private key and public key ID. Uploads (disabled by default, not wired yet) will need object-level `s3:PutObject`/`s3:GetObject` on the upload prefix only; see [AWS_INTEGRATION.md](AWS_INTEGRATION.md#6-upload-permissions-object_store_drivers3).
 
 ## Components
 
@@ -126,6 +126,13 @@ sequenceDiagram
     - Identifiers use `COLLATE "C"` so keyset pagination matches the in-memory adapter.
     - A contract test runs both adapters against the same dataset and requires identical results.
     The memory adapter stays for development and unit tests.
+11. **Media lifecycle as checked status transitions.** Media moves through `pending_upload → uploaded → processing → ready`, with `failed` and `disabled` as side exits (table in `internal/repository/lifecycle.go`). Writes go through the narrow `repository.MediaWriter` interface: `CreateMedia` (pending only) and `TransitionMedia`, which carries the status the caller expects. There is no general update. Specifically:
+    - The rules live in one place, `repository.ApplyTransition`, and both adapters only make it atomic. Memory holds a mutex; PostgreSQL locks the row (`SELECT … FOR UPDATE`) and repeats the status predicate in the `UPDATE`.
+    - A stale or concurrent writer gets `ErrStatusConflict` and nothing changes.
+    - `repository.ValidateMedia` and the CHECK constraints in migration `0002` encode the same invariants: the manifest is required when ready, the source key when uploaded, a reason exactly when failed, and a publication time only on ready or disabled media.
+    - A shared contract script (`internal/repository/repotest`) runs against both adapters and is compared step by step.
+    - Uploads are recorded in two parts: what the client **declared** when the upload was created (`upload_content_type`, `upload_size_bytes`, required for `pending_upload`), and what object storage **reported** when it was verified (`source_version_id`, `source_etag`, `source_size_bytes`, `source_content_type`, persisted atomically with `pending_upload → uploaded` and required to match the declaration). A version ID is required unless the caller explicitly opts out for unversioned local emulators. Media that predates uploads keeps these fields empty.
+    - Not yet wired into the API: no handler or service writes media yet.
 
 ## Concurrency and lifecycle
 

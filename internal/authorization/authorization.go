@@ -5,6 +5,9 @@
 //   - The subject must map to a known, enabled user.
 //   - The user must own the media item or hold an active (unexpired) grant.
 //   - Playback additionally requires the media to be in the "ready" state.
+//   - Managing a media item (uploading its source) is reserved for its
+//     owner; a grant never confers it.
+//   - Creating media requires a known, enabled user.
 //
 // Authenticated identity alone never implies access.
 package authorization
@@ -25,6 +28,8 @@ type Action string
 const (
 	ActionView Action = "view"
 	ActionPlay Action = "play"
+	// ActionManage covers owner-only changes such as uploading the source.
+	ActionManage Action = "manage"
 )
 
 // Access describes why access was granted.
@@ -48,6 +53,7 @@ const (
 	ReasonNoGrant      Reason = "no_grant"
 	ReasonGrantExpired Reason = "grant_expired"
 	ReasonNotPlayable  Reason = "not_playable"
+	ReasonNotOwner     Reason = "not_owner"
 )
 
 // Decision is the result of an authorization check.
@@ -60,6 +66,28 @@ type Decision struct {
 // Authorizer evaluates access to media.
 type Authorizer interface {
 	Authorize(ctx context.Context, subject string, m repository.Media, action Action) (Decision, error)
+}
+
+// AuthorizeCreate decides whether subject may create media: it must map to
+// a known, enabled user. Authenticated identity alone is not enough.
+func (s *Service) AuthorizeCreate(ctx context.Context, subject string) (Decision, error) {
+	_, d, err := s.activeUser(ctx, subject)
+	return d, err
+}
+
+// activeUser loads the user for subject. The decision is allowed only for
+// a known, enabled user; repository failures return an error (fail closed).
+func (s *Service) activeUser(ctx context.Context, subject string) (repository.User, Decision, error) {
+	user, err := s.users.GetUser(ctx, subject)
+	switch {
+	case errors.Is(err, repository.ErrNotFound):
+		return repository.User{}, Decision{Reason: ReasonUnknownUser}, nil
+	case err != nil:
+		return repository.User{}, Decision{}, fmt.Errorf("authorization: load user: %w", err)
+	case user.Disabled:
+		return repository.User{}, Decision{Reason: ReasonDisabledUser}, nil
+	}
+	return user, Decision{Allowed: true, Reason: ReasonAllowed}, nil
 }
 
 // Service is the default Authorizer backed by repositories.
@@ -80,17 +108,22 @@ func NewService(users repository.UserRepository, access repository.AccessReposit
 // Authorize implements Authorizer. Repository failures return an error and
 // must be treated as a denial by callers (fail closed).
 func (s *Service) Authorize(ctx context.Context, subject string, m repository.Media, action Action) (Decision, error) {
-	if action != ActionView && action != ActionPlay {
+	if action != ActionView && action != ActionPlay && action != ActionManage {
 		return Decision{}, fmt.Errorf("authorization: unknown action %q", action)
 	}
-	user, err := s.users.GetUser(ctx, subject)
-	switch {
-	case errors.Is(err, repository.ErrNotFound):
-		return Decision{Reason: ReasonUnknownUser}, nil
-	case err != nil:
-		return Decision{}, fmt.Errorf("authorization: load user: %w", err)
-	case user.Disabled:
-		return Decision{Reason: ReasonDisabledUser}, nil
+	user, d, err := s.activeUser(ctx, subject)
+	if err != nil || !d.Allowed {
+		return d, err
+	}
+
+	if action == ActionManage {
+		switch {
+		case m.OwnerID != user.ID:
+			return Decision{Reason: ReasonNotOwner}, nil
+		case m.Status == repository.MediaStatusDisabled:
+			return Decision{Reason: ReasonNotPlayable}, nil
+		}
+		return Decision{Allowed: true, Access: AccessOwner, Reason: ReasonAllowed}, nil
 	}
 
 	access := AccessNone

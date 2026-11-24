@@ -22,8 +22,9 @@ The application assumes **nothing else exists**: no NAT gateway, compute, databa
 | CloudFront **public key ID** | Terraform output, e.g. `aws_cloudfront_public_key.<name>.id`, sent as `CLOUDFRONT_PUBLIC_KEY_ID`. Not `aws_cloudfront_key_group.<name>.id` |
 | CloudFront **private key** | PEM matching that public key, in Secrets Manager (preferred) or a mounted secret |
 | Outbound HTTPS to the IdP JWKS | The only internet dependency |
-| No S3 permissions | Playback goes CloudFront → OAC → S3. The app never touches the bucket |
-| PostgreSQL (when `APP_STORAGE_DRIVER=postgres`) | Any PostgreSQL ≥ 14 reachable from the private subnets (tested with 18), for example Amazon RDS or Aurora PostgreSQL. **Not provisioned anywhere yet; it is paid infrastructure and needs approval.** The app needs one database and a role with `SELECT` on `users`, `media`, `access_grants` and `schema_migrations`. A separate migration role owns the schema and runs `media-api migrate up`. `DATABASE_URL` comes from Secrets Manager via the orchestrator's secret injection, with `sslmode=verify-full` against the RDS CA bundle |
+| No S3 permissions for playback | Playback goes CloudFront → OAC → S3; the API never reads media files |
+| Object-level S3 access under the upload prefix only (when `OBJECT_STORE_DRIVER=s3`) | Uploads are disabled by default. When enabled, the API presigns uploads and inspects the uploaded object; see [Upload permissions](#6-upload-permissions-object_store_drivers3). **Not configured anywhere yet** |
+| PostgreSQL (when `APP_STORAGE_DRIVER=postgres`) | Any PostgreSQL ≥ 14 reachable from the private subnets (tested with 18), for example Amazon RDS or Aurora PostgreSQL. **Not provisioned anywhere yet; it is paid infrastructure and needs approval.** The app needs one database and a role with `SELECT` on `users`, `media`, `access_grants` and `schema_migrations`. Once publishing endpoints are added (a later milestone step), it will also need `INSERT` and `UPDATE` on `media`; nothing in the current build writes. A separate migration role owns the schema and runs `media-api migrate up`. `DATABASE_URL` comes from Secrets Manager via the orchestrator's secret injection, with `sslmode=verify-full` against the RDS CA bundle |
 
 ## Infrastructure contract (to implement in `media-ops-platform`)
 
@@ -65,7 +66,7 @@ If Terraform generated the key pair (`tls_private_key`), the private key is alre
 }
 ```
 
-No `s3:*`, no `cloudfront:*`. The ECS *execution* role separately needs ECR pull and CloudWatch Logs.
+No `cloudfront:*`, and no S3 permissions for playback. S3 permissions are added only when uploads are enabled ([section 6](#6-upload-permissions-object_store_drivers3)). The ECS *execution* role separately needs ECR pull and CloudWatch Logs.
 
 ### 3. ECR repository (does not exist yet)
 
@@ -109,6 +110,35 @@ GitHub configuration: repository variables `AWS_ECR_PUBLISH_ROLE_ARN`, `ECR_REPO
 | Cache policy **without** `CloudFront-*` cookies in the cache key | Signed cookies are validated at the edge; including them would destroy cache hit rates |
 | Response-headers policy with CORS for the player origin (`Access-Control-Allow-Origin: https://app.example.com`, `Allow-Credentials: true`) | Browser HLS players fetch with credentials |
 | Alternate domain `media.example.com` + ACM certificate in **us-east-1** | Lets cookies set by `api.example.com` reach CloudFront ([domain constraint](CLOUDFRONT_SIGNING.md#domain-constraint)) |
+
+### 6. Upload permissions (`OBJECT_STORE_DRIVER=s3`)
+
+Uploads are disabled by default. Enabling them needs the following, implemented in the infrastructure repository. **Nothing here has been applied.**
+
+**API runtime role: object-level access under the upload prefix only.** The API presigns `PUT` uploads (S3 authorizes a presigned request with the signer's permissions) and calls `HeadObject` to verify an upload; `HeadObject` is authorized by `s3:GetObject`.
+
+```json
+{
+  "Sid": "PresignAndVerifyUploads",
+  "Effect": "Allow",
+  "Action": ["s3:PutObject", "s3:GetObject"],
+  "Resource": "arn:aws:s3:::media-ops-platform-dev-099989192901/uploads/*"
+}
+```
+
+- **Do not grant `s3:ListBucket`.** Without it, `HeadObject` on a missing object returns 403 instead of 404; the API treats both as "upload not complete yet", changes nothing and logs access-denied responses separately. Listing would expose every key in the bucket, including all media IDs under `media/`, and a `s3:prefix`-conditioned grant has not been shown to change `HeadObject` behaviour.
+- No `s3:DeleteObject`, ACL, tagging, bucket-policy or `media/*` permissions.
+- `S3_EXPECTED_BUCKET_OWNER` (the bucket's account ID, `099989192901` for dev) is required outside local. It is signed into every presigned upload and sent on `HeadObject`, so S3 rejects requests if the bucket name ever resolves to a bucket in another account.
+- `S3_UPLOAD_PREFIX` must not overlap `CLOUDFRONT_MEDIA_PATH_PREFIX`; the API refuses such a configuration.
+
+**Processing (a later component, not this API).** Every verified upload records `source_version_id`, `source_etag`, `source_size_bytes` and `source_content_type`.
+- Processing must read **exactly** that version: `GetObject` with `VersionId = source_version_id` (and `If-Match = source_etag`). This requires **`s3:GetObjectVersion`** on the upload prefix, for the processing role only.
+- **Never process the latest version when a version ID is recorded.** A presigned URL stays usable until it expires, so a later `PUT` can create newer, unverified versions. A missing version (404) or ETag mismatch (412) must mark the media `failed`, never fall back to the latest object.
+- Media verified without a version ID (unversioned local emulators only) must not be processed outside local development.
+
+**Bucket lifecycle.** Versioning must stay enabled on the media bucket. A noncurrent-version expiration rule for `uploads/` must keep noncurrent versions **longer than the maximum processing delay** (queueing plus retries), otherwise a pinned source version can disappear before it is processed. Abort incomplete multipart uploads after 1 day.
+
+**Browser uploads** additionally need a bucket CORS rule allowing `PUT` with the `Content-Type` header from the player origin. The expected-owner condition travels in the signed query string, so no extra request header is needed.
 
 ## Runtime networking (ECS Fargate or Kubernetes)
 

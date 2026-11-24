@@ -2,18 +2,26 @@ package postgres_test
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"net"
 	"reflect"
+	"regexp"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
+
+	"media-api/internal/config"
 	"media-api/internal/repository"
 	"media-api/internal/repository/memory"
 	"media-api/internal/repository/postgres"
+	"media-api/internal/repository/repotest"
 	"media-api/internal/testutil/pgtest"
 )
 
@@ -471,5 +479,592 @@ func TestNewStoreAndPoolLimits(t *testing.T) {
 	var app string
 	if err := db.QueryRow(`SELECT current_setting('application_name')`).Scan(&app); err != nil || app != "media-api" {
 		t.Fatalf("application_name = %q %v", app, err)
+	}
+}
+
+func pgFactory(t *testing.T, ds memory.Dataset) repotest.WriteStore {
+	store, _ := seeded(t, ds)
+	return store
+}
+
+func TestWriterContract(t *testing.T) {
+	repotest.RunWriterContract(t, pgFactory)
+}
+
+// TestWriterContractMatchesMemory runs the same write script against both
+// adapters and requires identical results step by step: returned records,
+// error classes and listings.
+func TestWriterContractMatchesMemory(t *testing.T) {
+	mem, err := memory.New(memory.SampleDataset())
+	if err != nil {
+		t.Fatal(err)
+	}
+	memTrace := repotest.Script(t, mem)
+	pgTrace := repotest.Script(t, pgFactory(t, memory.SampleDataset()))
+	if len(memTrace) != len(pgTrace) {
+		t.Fatalf("trace lengths differ: %d vs %d", len(memTrace), len(pgTrace))
+	}
+	for i := range memTrace {
+		if !reflect.DeepEqual(memTrace[i], pgTrace[i]) {
+			t.Errorf("step %q differs\n memory:   %+v\n postgres: %+v", memTrace[i].Name, memTrace[i], pgTrace[i])
+		}
+	}
+}
+
+func TestLifecycleSchemaConstraints(t *testing.T) {
+	_, s := seeded(t, memory.SampleDataset())
+	ctx := context.Background()
+	ins := func(status, manifest, extra, vals string) string {
+		return `INSERT INTO media (id, owner_id, title, status, manifest_path` + extra + `) VALUES ('m-c', 'user-alice', 't', '` +
+			status + `', '` + manifest + `'` + vals + `)`
+	}
+	bad := map[string]string{
+		"ready without manifest":        ins("ready", "", ", published_at", ", now()"),
+		"uploaded without source":       ins("uploaded", "", "", ""),
+		"absolute source key":           ins("uploaded", "", ", source_object_key", ", '/uploads/x'"),
+		"traversal source key":          ins("uploaded", "", ", source_object_key", ", 'uploads/../x'"),
+		"empty source segment":          ins("uploaded", "", ", source_object_key", ", 'uploads//x'"),
+		"wildcard source key":           ins("uploaded", "", ", source_object_key", ", 'uploads/*'"),
+		"empty source key":              ins("uploaded", "", ", source_object_key", ", ''"),
+		"failed without reason":         ins("failed", "", "", ""),
+		"failed blank reason":           ins("failed", "", ", failure_reason", ", '   '"),
+		"reason on ready":               ins("ready", "master.m3u8", ", failure_reason, published_at", ", 'x', now()"),
+		"reason with control char":      ins("failed", "", ", failure_reason", ", E'a\\nb'"),
+		"reason with C1 control":        ins("failed", "", ", failure_reason", ", E'a\\u0085b'"),
+		"oversized reason":              ins("failed", "", ", failure_reason", ", repeat('x', 1001)"),
+		"published while pending":       ins("pending_upload", "", ", published_at", ", now()"),
+		"bad manifest still rejected":   ins("processing", "../master.m3u8", "", ""),
+		"unknown status still rejected": ins("deleted", "", "", ""),
+		"duplicate source key": `INSERT INTO media (id, owner_id, title, status, manifest_path, source_object_key)
+			VALUES ('m-d1', 'user-alice', 't', 'uploaded', '', 'uploads/k'), ('m-d2', 'user-alice', 't', 'uploaded', '', 'uploads/k')`,
+	}
+	for name, q := range bad {
+		if _, err := s.DB.ExecContext(ctx, q); err == nil {
+			t.Errorf("%s: statement succeeded, want constraint violation", name)
+		}
+	}
+	good := map[string]string{
+		"pending without manifest": ins("pending_upload", "", ", upload_content_type, upload_size_bytes", ", 'video/mp4', 10"),
+		"uploaded with source": ins("uploaded", "", ", source_object_key, upload_content_type, upload_size_bytes, source_version_id, source_etag, source_size_bytes, source_content_type",
+			", 'uploads/m-c/source.mp4', 'video/mp4', 10, 'v1', '\"e\"', 10, 'video/mp4'"),
+		"failed with reason":       ins("failed", "", ", failure_reason", ", 'transcode error'"),
+		"disabled keeps reason":    ins("disabled", "", ", failure_reason, published_at", ", 'x', now()"),
+		"legacy ready unpublished": ins("ready", "master.m3u8", "", ""),
+	}
+	for name, q := range good {
+		if _, err := s.DB.ExecContext(ctx, q); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+		if _, err := s.DB.ExecContext(ctx, `DELETE FROM media WHERE id = 'm-c'`); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// TestUpgradeFromInitialSchema builds a database at version 1 with rows in
+// every pre-lifecycle state, applies the remaining migrations and checks
+// that the rows survive unchanged apart from the documented backfill.
+func TestUpgradeFromInitialSchema(t *testing.T) {
+	s := pgtest.New(t)
+	ctx := context.Background()
+	ms, err := postgres.Migrations()
+	if err != nil || len(ms) < 2 || ms[1].Name != "media_publishing" {
+		t.Fatalf("migrations: %v %+v", err, ms)
+	}
+	for _, q := range []string{postgres.CreateMigrationsTable, ms[0].SQL} {
+		if _, err := s.DB.ExecContext(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.DB.ExecContext(ctx, `INSERT INTO schema_migrations (version, name, checksum) VALUES ($1, $2, $3)`,
+		ms[0].Version, ms[0].Name, ms[0].Checksum); err != nil {
+		t.Fatal(err)
+	}
+	created := time.Date(2026, 1, 15, 9, 0, 0, 0, time.UTC)
+	for _, q := range []string{
+		`INSERT INTO users (id) VALUES ('u1')`,
+		`INSERT INTO media (id, owner_id, title, status, manifest_path, created_at) VALUES
+			('legacy-ready', 'u1', 't', 'ready', 'master.m3u8', $1),
+			('legacy-processing', 'u1', 't', 'processing', 'master.m3u8', $1),
+			('legacy-disabled', 'u1', 't', 'disabled', 'hls/master.m3u8', $1)`,
+		`INSERT INTO access_grants (user_id, media_id) VALUES ('u1', 'legacy-ready')`,
+	} {
+		var args []any
+		if strings.Contains(q, "$1") {
+			args = append(args, created)
+		}
+		if _, err := s.DB.ExecContext(ctx, q, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := postgres.Open(ctx, postgres.Options{URL: s.URL}); !errors.Is(err, postgres.ErrSchemaOutdated) {
+		t.Fatalf("v1 schema accepted by Open: %v", err)
+	}
+	applied, err := postgres.Migrate(ctx, s.DB)
+	if err != nil || len(applied) != len(ms)-1 || applied[0].Version != 2 {
+		t.Fatalf("upgrade applied %+v: %v", applied, err)
+	}
+	store, err := postgres.Open(ctx, postgres.Options{URL: s.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	want := map[string]repository.Media{
+		"legacy-ready":      {Status: repository.MediaStatusReady, ManifestPath: "master.m3u8", PublishedAt: created},
+		"legacy-processing": {Status: repository.MediaStatusProcessing, ManifestPath: "master.m3u8"},
+		"legacy-disabled":   {Status: repository.MediaStatusDisabled, ManifestPath: "hls/master.m3u8"},
+	}
+	for id, w := range want {
+		m, err := store.GetMedia(ctx, id)
+		w.ID, w.OwnerID, w.Title, w.CreatedAt = id, "u1", "t", created
+		if err != nil || !reflect.DeepEqual(m, w) {
+			t.Errorf("%s after upgrade:\n got  %+v %v\n want %+v", id, m, err, w)
+		}
+	}
+	if _, err := store.GetGrant(ctx, "u1", "legacy-ready"); err != nil {
+		t.Errorf("grant lost: %v", err)
+	}
+	// Upgraded legacy media follows the lifecycle like new media.
+	if _, err := store.TransitionMedia(ctx, repository.MediaTransition{MediaID: "legacy-processing", From: repository.MediaStatusProcessing,
+		To: repository.MediaStatusReady, At: time.Now()}); err != nil {
+		t.Errorf("publish legacy processing media: %v", err)
+	}
+	if _, err := store.TransitionMedia(ctx, repository.MediaTransition{MediaID: "legacy-disabled", From: repository.MediaStatusDisabled,
+		To: repository.MediaStatusReady, At: time.Now()}); !errors.Is(err, repository.ErrInvalidTransition) {
+		t.Errorf("legacy disabled media without publication time re-enabled: %v", err)
+	}
+}
+
+func TestWriteErrorsDoNotEchoValues(t *testing.T) {
+	pg, _ := seeded(t, memory.SampleDataset())
+	ctx := context.Background()
+	key := "uploads/secretish-value/source.mp4"
+	for _, id := range []string{"w1", "w2"} {
+		if _, err := pg.CreateMedia(ctx, repository.Media{ID: id, OwnerID: "user-alice", Title: "t",
+			Status: repository.MediaStatusPendingUpload, CreatedAt: time.Now(), UploadContentType: "video/mp4", UploadSizeBytes: 10}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tr := repository.MediaTransition{MediaID: "w1", From: repository.MediaStatusPendingUpload, To: repository.MediaStatusUploaded, SourceObjectKey: key,
+		SourceVersionID: "v1", SourceETag: `"e"`, SourceSizeBytes: 10, SourceContentType: "video/mp4", At: time.Now()}
+	if _, err := pg.TransitionMedia(ctx, tr); err != nil {
+		t.Fatal(err)
+	}
+	tr.MediaID = "w2"
+	_, err := pg.TransitionMedia(ctx, tr)
+	if !errors.Is(err, repository.ErrConflict) || strings.Contains(err.Error(), "secretish") {
+		t.Fatalf("err = %v", err)
+	}
+	if m, _ := pg.GetMedia(ctx, "w2"); m.Status != repository.MediaStatusPendingUpload {
+		t.Fatalf("failed transition was applied: %+v", m)
+	}
+}
+
+// schemaAt returns an isolated schema with exactly the first n embedded
+// migrations applied, as an older release would have left it.
+func schemaAt(t *testing.T, n int) *pgtest.Schema {
+	t.Helper()
+	s := pgtest.New(t)
+	ctx := context.Background()
+	ms, err := postgres.Migrations()
+	if err != nil || len(ms) < n {
+		t.Fatalf("migrations: %v", err)
+	}
+	if _, err := s.DB.ExecContext(ctx, postgres.CreateMigrationsTable); err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range ms[:n] {
+		if _, err := s.DB.ExecContext(ctx, m.SQL); err != nil {
+			t.Fatalf("apply %04d: %v", m.Version, err)
+		}
+		if _, err := s.DB.ExecContext(ctx, `INSERT INTO schema_migrations (version, name, checksum) VALUES ($1, $2, $3)`,
+			m.Version, m.Name, m.Checksum); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return s
+}
+
+// TestUpgradeFromLifecycleSchema upgrades a version-2 database holding rows
+// in every lifecycle state. Rows that predate uploads keep empty upload
+// columns (nothing is invented); rows that cannot satisfy the new rules
+// are moved to failed with an explicit reason; nothing else changes.
+func TestUpgradeFromLifecycleSchema(t *testing.T) {
+	s := schemaAt(t, 2)
+	ctx := context.Background()
+	created := time.Date(2026, 6, 1, 8, 0, 0, 0, time.UTC)
+	for _, q := range []string{
+		`INSERT INTO users (id) VALUES ('u1')`,
+		`INSERT INTO media (id, owner_id, title, status, manifest_path, created_at, published_at) VALUES
+			('m-ready', 'u1', 't', 'ready', 'master.m3u8', $1, $1)`,
+		`INSERT INTO media (id, owner_id, title, status, manifest_path, created_at, source_object_key) VALUES
+			('m-processing', 'u1', 't', 'processing', 'master.m3u8', $1, 'uploads/m-processing/source.mp4')`,
+		`INSERT INTO media (id, owner_id, title, status, manifest_path, created_at, published_at) VALUES
+			('m-disabled', 'u1', 't', 'disabled', 'master.m3u8', $1, $1)`,
+		`INSERT INTO media (id, owner_id, title, status, manifest_path, created_at, failure_reason) VALUES
+			('m-failed', 'u1', 't', 'failed', '', $1, 'transcode error')`,
+		`INSERT INTO media (id, owner_id, title, status, manifest_path, created_at) VALUES
+			('m-pending', 'u1', 't', 'pending_upload', '', $1)`,
+		`INSERT INTO media (id, owner_id, title, status, manifest_path, created_at, source_object_key) VALUES
+			('m-uploaded', 'u1', 't', 'uploaded', '', $1, 'uploads/m-uploaded/source.mp4')`,
+	} {
+		var args []any
+		if strings.Contains(q, "$1") {
+			args = append(args, created)
+		}
+		if _, err := s.DB.ExecContext(ctx, q, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	applied, err := postgres.Migrate(ctx, s.DB)
+	if err != nil || len(applied) != 1 || applied[0].Version != 3 || applied[0].Name != "upload_source_metadata" {
+		t.Fatalf("upgrade applied %+v: %v", applied, err)
+	}
+	store, err := postgres.Open(ctx, postgres.Options{URL: s.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	get := func(id string) repository.Media {
+		t.Helper()
+		m, err := store.GetMedia(ctx, id)
+		if err != nil {
+			t.Fatalf("%s: %v", id, err)
+		}
+		if m.UploadContentType != "" || m.UploadSizeBytes != 0 || m.SourceVersionID != "" || m.SourceETag != "" ||
+			m.SourceSizeBytes != 0 || m.SourceContentType != "" {
+			t.Fatalf("%s gained upload metadata during the upgrade: %+v", id, m)
+		}
+		return m
+	}
+	for id, status := range map[string]repository.MediaStatus{
+		"m-ready": repository.MediaStatusReady, "m-processing": repository.MediaStatusProcessing,
+		"m-disabled": repository.MediaStatusDisabled, "m-failed": repository.MediaStatusFailed,
+	} {
+		if m := get(id); m.Status != status {
+			t.Errorf("%s: status changed to %s", id, m.Status)
+		}
+	}
+	if m := get("m-ready"); !m.PublishedAt.Equal(created) || m.ManifestPath != "master.m3u8" {
+		t.Errorf("ready row changed: %+v", m)
+	}
+	if m := get("m-processing"); m.SourceObjectKey != "uploads/m-processing/source.mp4" {
+		t.Errorf("processing row lost its key: %+v", m)
+	}
+	if m := get("m-failed"); m.FailureReason != "transcode error" {
+		t.Errorf("failed row changed: %+v", m)
+	}
+	if m := get("m-pending"); m.Status != repository.MediaStatusFailed || !strings.Contains(m.FailureReason, "declared content type and size (migration 0003)") {
+		t.Errorf("undeclared pending upload: %+v", m)
+	}
+	if m := get("m-uploaded"); m.Status != repository.MediaStatusFailed || !strings.Contains(m.FailureReason, "without verified source metadata (migration 0003)") ||
+		m.SourceObjectKey != "uploads/m-uploaded/source.mp4" {
+		t.Errorf("unverified upload: %+v", m)
+	}
+	// The reconciled rows follow the lifecycle afterwards.
+	if _, err := store.TransitionMedia(ctx, repository.MediaTransition{MediaID: "m-uploaded", From: repository.MediaStatusFailed,
+		To: repository.MediaStatusDisabled, At: time.Now()}); err != nil {
+		t.Errorf("disable reconciled row: %v", err)
+	}
+	// Re-running is a no-op.
+	if again, err := postgres.Migrate(ctx, s.DB); err != nil || len(again) != 0 {
+		t.Fatalf("second migrate: %v %d", err, len(again))
+	}
+}
+
+func TestUploadSchemaConstraints(t *testing.T) {
+	_, s := seeded(t, memory.SampleDataset())
+	ctx := context.Background()
+	const base = `INSERT INTO media (id, owner_id, title, status, manifest_path, source_object_key, failure_reason,
+		upload_content_type, upload_size_bytes, source_version_id, source_etag, source_size_bytes, source_content_type)
+		VALUES ('m-c', 'user-alice', 't', $1, '', $2, $3, $4, $5, $6, $7, $8, $9)`
+	type row struct {
+		status, key, reason, upType string
+		upSize                      int64
+		version, etag               string
+		srcSize                     int64
+		srcType                     string
+	}
+	exec := func(r row) error {
+		var key any
+		if r.key != "" {
+			key = r.key
+		}
+		_, err := s.DB.ExecContext(ctx, base, r.status, key, r.reason, r.upType, r.upSize, r.version, r.etag, r.srcSize, r.srcType)
+		if err == nil {
+			_, _ = s.DB.ExecContext(ctx, `DELETE FROM media WHERE id = 'm-c'`)
+		}
+		return err
+	}
+	const k, e = "uploads/m-c/source.mp4", `"etag"`
+	good := map[string]row{
+		"pending declared":     {status: "pending_upload", upType: "video/mp4", upSize: 10},
+		"uploaded verified":    {status: "uploaded", key: k, upType: "video/mp4", upSize: 10, version: "v1", etag: e, srcSize: 10, srcType: "video/mp4"},
+		"uploaded unversioned": {status: "uploaded", key: k, upType: "video/mp4", upSize: 10, etag: e, srcSize: 10, srcType: "video/mp4"},
+		"failed keeps source":  {status: "failed", key: k, reason: "x", upType: "video/mp4", upSize: 10, version: "v1", etag: e, srcSize: 10, srcType: "video/mp4"},
+		"failed declared only": {status: "failed", reason: "x", upType: "video/mp4", upSize: 10},
+		"max size":             {status: "pending_upload", upType: "video/mp4", upSize: 5 << 30},
+		"long version":         {status: "uploaded", key: k, upType: "video/mp4", upSize: 10, version: strings.Repeat("v", 1024), etag: e, srcSize: 10, srcType: "video/mp4"},
+	}
+	// Every content type configuration allows is accepted by the schema.
+	for _, ct := range config.UploadContentTypes() {
+		good["declared "+ct] = row{status: "pending_upload", upType: ct, upSize: 10}
+		good["verified "+ct] = row{status: "uploaded", key: k, upType: ct, upSize: 10, version: "v1", etag: e, srcSize: 10, srcType: ct}
+	}
+	for name, r := range good {
+		if err := exec(r); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	bad := map[string]row{
+		"pending undeclared":        {status: "pending_upload"},
+		"declared type only":        {status: "failed", reason: "x", upType: "video/mp4"},
+		"declared size only":        {status: "failed", reason: "x", upSize: 10},
+		"declared unsupported type": {status: "pending_upload", upType: "video/x-matroska", upSize: 10},
+		"declared uppercase type":   {status: "pending_upload", upType: "VIDEO/MP4", upSize: 10},
+		"declared negative":         {status: "pending_upload", upType: "video/mp4", upSize: -1},
+		"declared above 5 GiB":      {status: "pending_upload", upType: "video/mp4", upSize: 5<<30 + 1},
+		"uploaded unverified":       {status: "uploaded", key: k, upType: "video/mp4", upSize: 10},
+		"verified without key":      {status: "failed", reason: "x", upType: "video/mp4", upSize: 10, etag: e, srcSize: 10, srcType: "video/mp4"},
+		"verified undeclared":       {status: "processing", key: k, etag: e, srcSize: 10, srcType: "video/mp4"},
+		"verified size differs":     {status: "uploaded", key: k, upType: "video/mp4", upSize: 10, etag: e, srcSize: 11, srcType: "video/mp4"},
+		"verified type differs":     {status: "uploaded", key: k, upType: "video/mp4", upSize: 10, etag: e, srcSize: 10, srcType: "video/webm"},
+		"etag without size":         {status: "uploaded", key: k, upType: "video/mp4", upSize: 10, etag: e, srcType: "video/mp4"},
+		"size without etag":         {status: "processing", key: k, upType: "video/mp4", upSize: 10, srcSize: 10, srcType: "video/mp4"},
+		"version without etag":      {status: "processing", key: k, upType: "video/mp4", upSize: 10, version: "v1"},
+		"etag with space":           {status: "uploaded", key: k, upType: "video/mp4", upSize: 10, etag: `"a b"`, srcSize: 10, srcType: "video/mp4"},
+		"version with control":      {status: "uploaded", key: k, upType: "video/mp4", upSize: 10, version: "v\x01", etag: e, srcSize: 10, srcType: "video/mp4"},
+		"version non-ascii":         {status: "uploaded", key: k, upType: "video/mp4", upSize: 10, version: "vé", etag: e, srcSize: 10, srcType: "video/mp4"},
+		"version too long":          {status: "uploaded", key: k, upType: "video/mp4", upSize: 10, version: strings.Repeat("v", 1025), etag: e, srcSize: 10, srcType: "video/mp4"},
+		"verified unsupported type": {status: "uploaded", key: k, upType: "video/mp4", upSize: 10, etag: e, srcSize: 10, srcType: "text/html"},
+	}
+	for name, r := range bad {
+		if err := exec(r); err == nil {
+			t.Errorf("%s: row accepted, want constraint violation", name)
+		}
+	}
+}
+
+// TestPendingUploadHasNoSourceConstraint checks that PostgreSQL rejects a
+// pending upload with a source key or any single verified field, and that
+// the rejection comes from media_pending_has_no_source specifically.
+func TestPendingUploadHasNoSourceConstraint(t *testing.T) {
+	_, s := seeded(t, memory.SampleDataset())
+	ctx := context.Background()
+	insert := func(extra string, args ...any) error {
+		q := `INSERT INTO media (id, owner_id, title, status, manifest_path, upload_content_type, upload_size_bytes` +
+			extra + `) VALUES ('m-p', 'user-alice', 't', 'pending_upload', '', 'video/mp4', 4096` + placeholders(len(args)) + `)`
+		_, err := s.DB.ExecContext(ctx, q, args...)
+		if err == nil {
+			_, _ = s.DB.ExecContext(ctx, `DELETE FROM media WHERE id = 'm-p'`)
+		}
+		return err
+	}
+	if err := insert(""); err != nil {
+		t.Fatalf("valid pending upload rejected: %v", err)
+	}
+	cases := map[string]struct {
+		cols string
+		args []any
+	}{
+		"source key":          {", source_object_key", []any{"uploads/m-p/source.mp4"}},
+		"version id":          {", source_version_id", []any{"v1"}},
+		"etag":                {", source_etag", []any{`"e"`}},
+		"source size":         {", source_size_bytes", []any{int64(4096)}},
+		"source content type": {", source_content_type", []any{"video/mp4"}},
+		"complete verified source": {", source_object_key, source_version_id, source_etag, source_size_bytes, source_content_type",
+			[]any{"uploads/m-p/source.mp4", "v1", `"e"`, int64(4096), "video/mp4"}},
+	}
+	for name, c := range cases {
+		err := insert(c.cols, c.args...)
+		var pgErr *pgconn.PgError
+		if !errors.As(err, &pgErr) || pgErr.ConstraintName != "media_pending_has_no_source" {
+			t.Errorf("%s: err = %v, want a media_pending_has_no_source violation", name, err)
+		}
+	}
+	// An existing pending row cannot be given a source by a direct update.
+	if _, err := s.DB.ExecContext(ctx, `INSERT INTO media (id, owner_id, title, status, manifest_path, upload_content_type, upload_size_bytes)
+		VALUES ('m-p', 'user-alice', 't', 'pending_upload', '', 'video/mp4', 4096)`); err != nil {
+		t.Fatal(err)
+	}
+	_, err := s.DB.ExecContext(ctx, `UPDATE media SET source_object_key = 'uploads/m-p/source.mp4' WHERE id = 'm-p'`)
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) || pgErr.ConstraintName != "media_pending_has_no_source" {
+		t.Errorf("update of a pending row: err = %v", err)
+	}
+}
+
+func placeholders(n int) string {
+	var b strings.Builder
+	for i := 1; i <= n; i++ {
+		b.WriteString(", $" + strconv.Itoa(i))
+	}
+	return b.String()
+}
+
+// TestImportMapsUploadFields seeds every column through Import and reads it
+// back unchanged, so the seed path and the read path agree.
+func TestImportMapsUploadFields(t *testing.T) {
+	created := time.Date(2026, 6, 1, 8, 0, 0, 0, time.UTC)
+	ds := memory.Dataset{
+		Users: []repository.User{{ID: "u1"}},
+		Media: []repository.Media{
+			{ID: "m-pending", OwnerID: "u1", Title: "t", Status: repository.MediaStatusPendingUpload, CreatedAt: created,
+				UploadContentType: "video/webm", UploadSizeBytes: 123},
+			{ID: "m-uploaded", OwnerID: "u1", Title: "t", Status: repository.MediaStatusUploaded, CreatedAt: created,
+				SourceObjectKey: "uploads/m-uploaded/source.mov", UploadContentType: "video/quicktime", UploadSizeBytes: 456,
+				SourceVersionID: "3HL4kqtJlcpXroDTDmJ+rmSpXd3dIbrHY", SourceETag: `"9b2cf535f27731c974343645a3985328"`,
+				SourceSizeBytes: 456, SourceContentType: "video/quicktime"},
+		},
+	}
+	if err := ds.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	pg, _ := seeded(t, ds)
+	for _, want := range ds.Media {
+		got, err := pg.GetMedia(context.Background(), want.ID)
+		if err != nil || !reflect.DeepEqual(got, want) {
+			t.Errorf("%s:\n got  %+v %v\n want %+v", want.ID, got, err, want)
+		}
+	}
+}
+
+// allowListCheck matches a CHECK constraint that is a pure allow-list, as
+// PostgreSQL renders `col IN ('a', 'b')`; anything else (deny-lists, OR
+// branches, casts or functions) does not match and fails the test.
+var (
+	allowListCheck = regexp.MustCompile(`^CHECK \(\(([a-z_]+) = ANY \(ARRAY\[(.*)\]\)\)\)$`)
+	textLiteral    = regexp.MustCompile(`'((?:[^']|'')*)'::text`)
+)
+
+// parseAllowList returns the column and string literals of an allow-list
+// constraint definition from pg_get_constraintdef.
+func parseAllowList(def string) (column string, values []string, err error) {
+	m := allowListCheck.FindStringSubmatch(def)
+	if m == nil {
+		return "", nil, errors.New("not a plain allow-list constraint: " + def)
+	}
+	var elems []string
+	for _, lit := range textLiteral.FindAllStringSubmatch(m[2], -1) {
+		elems = append(elems, lit[0])
+		values = append(values, strings.ReplaceAll(lit[1], "''", "'"))
+	}
+	// Every array element must be a text literal: rebuilding the list from
+	// the literals must give back exactly what PostgreSQL printed.
+	if strings.Join(elems, ", ") != m[2] {
+		return "", nil, errors.New("allow-list contains non-literal elements: " + def)
+	}
+	return m[1], values, nil
+}
+
+// diffAllowList compares the SQL values with {""} ∪ config.UploadContentTypes()
+// and returns configured values missing from SQL and SQL-only extras.
+func diffAllowList(sqlValues []string) (missing, extra []string) {
+	want := append([]string{""}, config.UploadContentTypes()...)
+	for _, w := range want {
+		if !slices.Contains(sqlValues, w) {
+			missing = append(missing, w)
+		}
+	}
+	seen := map[string]int{}
+	for _, v := range sqlValues {
+		seen[v]++
+		// Values not configured, and duplicates, are both drift.
+		if !slices.Contains(want, v) || seen[v] > 1 {
+			extra = append(extra, v)
+		}
+	}
+	return missing, extra
+}
+
+func constraintDef(t *testing.T, db interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, name string) string {
+	t.Helper()
+	var def string
+	err := db.QueryRowContext(context.Background(),
+		`SELECT pg_get_constraintdef(c.oid) FROM pg_constraint c
+		  WHERE c.conname = $1 AND c.conrelid = 'media'::regclass AND c.contype = 'c'`, name).Scan(&def)
+	if err != nil {
+		t.Fatalf("read constraint %s: %v", name, err)
+	}
+	return def
+}
+
+// TestContentTypeConstraintsMatchConfig requires the SQL content-type
+// allow-lists to equal {""} ∪ config.UploadContentTypes() exactly: a
+// configured type missing from SQL and an SQL-only extra both fail.
+func TestContentTypeConstraintsMatchConfig(t *testing.T) {
+	s := pgtest.Migrated(t)
+	for name, column := range map[string]string{
+		"media_upload_content_type_valid": "upload_content_type",
+		"media_source_content_type_valid": "source_content_type",
+	} {
+		def := constraintDef(t, s.DB, name)
+		col, values, err := parseAllowList(def)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if col != column {
+			t.Errorf("%s constrains %q, want %q", name, col, column)
+		}
+		if missing, extra := diffAllowList(values); len(missing) > 0 || len(extra) > 0 {
+			t.Errorf("%s differs from config.UploadContentTypes(): missing %q, SQL-only %q (definition: %s)", name, missing, extra, def)
+		}
+	}
+}
+
+// TestContentTypeParityDetectsDrift proves the parity check works in both
+// directions against real constraint definitions: it alters the
+// constraints in an isolated schema and expects the drift to be reported.
+func TestContentTypeParityDetectsDrift(t *testing.T) {
+	s := pgtest.Migrated(t)
+	ctx := context.Background()
+	replace := func(list string) []string {
+		t.Helper()
+		if _, err := s.DB.ExecContext(ctx, `ALTER TABLE media DROP CONSTRAINT media_upload_content_type_valid,
+			ADD CONSTRAINT media_upload_content_type_valid CHECK (upload_content_type IN (`+list+`))`); err != nil {
+			t.Fatal(err)
+		}
+		_, values, err := parseAllowList(constraintDef(t, s.DB, "media_upload_content_type_valid"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return values
+	}
+	all := "'', 'video/mp4', 'video/quicktime', 'video/webm'"
+	if missing, extra := diffAllowList(replace(all)); len(missing)+len(extra) != 0 {
+		t.Fatalf("baseline reported drift: %q %q", missing, extra)
+	}
+	if missing, extra := diffAllowList(replace(all + ", 'video/ogg'")); len(missing) != 0 || !slices.Equal(extra, []string{"video/ogg"}) {
+		t.Errorf("SQL-only extra not detected: missing %q, extra %q", missing, extra)
+	}
+	if missing, extra := diffAllowList(replace("'', 'video/mp4', 'video/quicktime'")); !slices.Equal(missing, []string{"video/webm"}) || len(extra) != 0 {
+		t.Errorf("configured type missing from SQL not detected: missing %q, extra %q", missing, extra)
+	}
+	if missing, _ := diffAllowList(replace("'video/mp4', 'video/quicktime', 'video/webm'")); !slices.Equal(missing, []string{""}) {
+		t.Errorf("missing empty value not detected: %q", missing)
+	}
+	if _, extra := diffAllowList(replace(all + ", 'it''s'")); !slices.Equal(extra, []string{"it's"}) {
+		t.Errorf("quoted literal not decoded: %q", extra)
+	}
+}
+
+func TestParseAllowListRejectsOtherShapes(t *testing.T) {
+	for _, def := range []string{
+		`CHECK ((upload_content_type <> ALL (ARRAY['x'::text])))`,
+		`CHECK (((upload_content_type = ANY (ARRAY['video/mp4'::text])) OR (upload_content_type ~~ 'video/%'::text)))`,
+		`CHECK ((upload_content_type = ANY (ARRAY['video/mp4'::text, lower('X'::text)])))`,
+		`CHECK ((upload_content_type IS NOT NULL))`,
+	} {
+		if _, _, err := parseAllowList(def); err == nil {
+			t.Errorf("accepted %s", def)
+		}
+	}
+	col, values, err := parseAllowList(`CHECK ((upload_content_type = ANY (ARRAY[''::text, 'video/mp4'::text])))`)
+	if err != nil || col != "upload_content_type" || !slices.Equal(values, []string{"", "video/mp4"}) {
+		t.Fatalf("parse = %q %q %v", col, values, err)
 	}
 }

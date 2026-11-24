@@ -14,10 +14,18 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/stdlib"
 
 	"media-api/internal/repository"
-	"media-api/internal/security"
+)
+
+// SQLSTATE codes mapped by mapWriteErr.
+const (
+	sqlStateUniqueViolation     = "23505"
+	sqlStateForeignKeyViolation = "23503"
+	sqlStateCheckViolation      = "23514"
+	sqlStateNotNullViolation    = "23502"
 )
 
 // Options configure the connection pool. Zero values select the defaults
@@ -59,7 +67,10 @@ type Store struct {
 	db *sql.DB
 }
 
-var _ repository.Store = (*Store)(nil)
+var (
+	_ repository.Store       = (*Store)(nil)
+	_ repository.MediaWriter = (*Store)(nil)
+)
 
 func (o Options) withDefaults() Options {
 	if o.MaxOpenConns <= 0 {
@@ -163,30 +174,125 @@ func (s *Store) GetUser(ctx context.Context, id string) (repository.User, error)
 	return u, nil
 }
 
+// mediaColumns is the column list scanned by scanMedia.
+const mediaColumns = `id, owner_id, title, description, duration_seconds, status, manifest_path, created_at,
+       source_object_key, published_at, failure_reason,
+       upload_content_type, upload_size_bytes,
+       source_version_id, source_etag, source_size_bytes, source_content_type`
+
+// rowScanner is satisfied by *sql.Row and *sql.Rows.
+type rowScanner interface{ Scan(dest ...any) error }
+
+func scanMedia(r rowScanner) (repository.Media, error) {
+	var (
+		m         repository.Media
+		status    string
+		sourceKey sql.NullString
+		published sql.NullTime
+	)
+	err := r.Scan(&m.ID, &m.OwnerID, &m.Title, &m.Description, &m.DurationSeconds, &status, &m.ManifestPath, &m.CreatedAt,
+		&sourceKey, &published, &m.FailureReason,
+		&m.UploadContentType, &m.UploadSizeBytes,
+		&m.SourceVersionID, &m.SourceETag, &m.SourceSizeBytes, &m.SourceContentType)
+	if err != nil {
+		return repository.Media{}, err
+	}
+	m.Status = repository.MediaStatus(status)
+	m.CreatedAt = m.CreatedAt.UTC()
+	m.SourceObjectKey = sourceKey.String
+	if published.Valid {
+		m.PublishedAt = published.Time.UTC()
+	}
+	return m, nil
+}
+
 // GetMedia implements repository.MediaRepository.
 func (s *Store) GetMedia(ctx context.Context, id string) (repository.Media, error) {
 	if err := ctx.Err(); err != nil {
 		return repository.Media{}, err
 	}
-	var (
-		m      repository.Media
-		status string
-	)
-	err := s.db.QueryRowContext(ctx,
-		`SELECT id, owner_id, title, description, duration_seconds, status, manifest_path, created_at
-		   FROM media WHERE id = $1`, id).
-		Scan(&m.ID, &m.OwnerID, &m.Title, &m.Description, &m.DurationSeconds, &status, &m.ManifestPath, &m.CreatedAt)
+	m, err := scanMedia(s.db.QueryRowContext(ctx, `SELECT `+mediaColumns+` FROM media WHERE id = $1`, id))
 	if err != nil {
 		return repository.Media{}, mapErr("get media", err)
 	}
-	m.Status = repository.MediaStatus(status)
-	m.CreatedAt = m.CreatedAt.UTC()
 	// Defense in depth: values flow into CloudFront policies and URLs, so
 	// rows that bypassed the schema checks are refused, not served.
-	if !security.ValidMediaID(m.ID) || !security.ValidManifestPath(m.ManifestPath) {
+	if err := repository.ValidateMedia(m); err != nil {
 		return repository.Media{}, fmt.Errorf("postgres: get media: row %q failed validation", id)
 	}
 	return m, nil
+}
+
+// CreateMedia implements repository.MediaWriter.
+func (s *Store) CreateMedia(ctx context.Context, m repository.Media) (repository.Media, error) {
+	if err := ctx.Err(); err != nil {
+		return repository.Media{}, err
+	}
+	m, err := repository.NewPendingMedia(m)
+	if err != nil {
+		return repository.Media{}, err
+	}
+	_, err = s.db.ExecContext(ctx,
+		`INSERT INTO media (id, owner_id, title, description, duration_seconds, status, manifest_path, created_at, updated_at,
+		                    upload_content_type, upload_size_bytes)
+		 VALUES ($1, $2, $3, $4, $5, $6, '', $7, $7, $8, $9)`,
+		m.ID, m.OwnerID, m.Title, m.Description, m.DurationSeconds, string(m.Status), m.CreatedAt,
+		m.UploadContentType, m.UploadSizeBytes)
+	if err != nil {
+		return repository.Media{}, mapWriteErr("create media", err)
+	}
+	return m, nil
+}
+
+// TransitionMedia implements repository.MediaWriter. The row is locked for
+// the duration of the transaction, so concurrent transitions of the same
+// media serialize: the first wins and the others see the new status and
+// fail with ErrStatusConflict. The UPDATE repeats the status predicate as a
+// second guard.
+func (s *Store) TransitionMedia(ctx context.Context, t repository.MediaTransition) (_ repository.Media, err error) {
+	if err := ctx.Err(); err != nil {
+		return repository.Media{}, err
+	}
+	if err := t.Validate(); err != nil {
+		return repository.Media{}, err
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return repository.Media{}, mapErr("transition media: begin", err)
+	}
+	defer func() {
+		if err != nil {
+			_ = tx.Rollback()
+		}
+	}()
+
+	cur, err := scanMedia(tx.QueryRowContext(ctx, `SELECT `+mediaColumns+` FROM media WHERE id = $1 FOR UPDATE`, t.MediaID))
+	if err != nil {
+		return repository.Media{}, mapErr("transition media", err)
+	}
+	next, err := repository.ApplyTransition(cur, t)
+	if err != nil {
+		return repository.Media{}, err
+	}
+	res, err := tx.ExecContext(ctx,
+		`UPDATE media
+		    SET status = $3, manifest_path = $4, source_object_key = $5, published_at = $6,
+		        failure_reason = $7, updated_at = $8,
+		        source_version_id = $9, source_etag = $10, source_size_bytes = $11, source_content_type = $12
+		  WHERE id = $1 AND status = $2`,
+		next.ID, string(t.From), string(next.Status), next.ManifestPath, nullString(next.SourceObjectKey),
+		nullTime(next.PublishedAt), next.FailureReason, repository.NormalizeTime(t.At),
+		next.SourceVersionID, next.SourceETag, next.SourceSizeBytes, next.SourceContentType)
+	if err != nil {
+		return repository.Media{}, mapWriteErr("transition media", err)
+	}
+	if n, err := res.RowsAffected(); err != nil || n != 1 {
+		return repository.Media{}, fmt.Errorf("%w: expected %s", repository.ErrStatusConflict, t.From)
+	}
+	if err := tx.Commit(); err != nil {
+		return repository.Media{}, mapErr("transition media: commit", err)
+	}
+	return next, nil
 }
 
 // GetGrant implements repository.AccessRepository.
@@ -262,6 +368,29 @@ func (s *Store) Ping(ctx context.Context) error {
 		return fmt.Errorf("postgres: ping: %w", err)
 	}
 	return nil
+}
+
+// mapWriteErr maps constraint violations to repository errors. Only the
+// SQLSTATE class is used; the server message (which may echo values) is not
+// included.
+func mapWriteErr(op string, err error) error {
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		switch pgErr.Code {
+		case sqlStateUniqueViolation:
+			return fmt.Errorf("%w: postgres: %s: %s", repository.ErrConflict, op, pgErr.ConstraintName)
+		case sqlStateForeignKeyViolation, sqlStateCheckViolation, sqlStateNotNullViolation:
+			return fmt.Errorf("%w: postgres: %s: %s", repository.ErrInvalidMedia, op, pgErr.ConstraintName)
+		}
+	}
+	return mapErr(op, err)
+}
+
+func nullString(v string) any {
+	if v == "" {
+		return nil
+	}
+	return v
 }
 
 // mapErr converts sql.ErrNoRows to repository.ErrNotFound and annotates

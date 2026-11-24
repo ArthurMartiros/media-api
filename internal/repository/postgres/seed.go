@@ -54,10 +54,21 @@ func Import(ctx context.Context, db *sql.DB, ds Dataset) (ImportResult, error) {
 	}
 	for _, m := range ds.Media {
 		n, err := exec("media "+m.ID,
-			`INSERT INTO media (id, owner_id, title, description, duration_seconds, status, manifest_path, created_at)
-			 VALUES ($1, $2, $3, $4, $5, $6, $7, COALESCE($8, now()))
+			// Ready media without a publication time (datasets predating the
+			// lifecycle) is published at its creation time, matching
+			// repository.WithLegacyDefaults and the 0002 backfill.
+			`INSERT INTO media (id, owner_id, title, description, duration_seconds, status, manifest_path, created_at,
+			                   source_object_key, published_at, failure_reason,
+			                   upload_content_type, upload_size_bytes,
+			                   source_version_id, source_etag, source_size_bytes, source_content_type)
+			 VALUES ($1, $2, $3, $4, $5, $6, $7, COALESCE($8, now()),
+			         $9, COALESCE($10, CASE WHEN $6 = 'ready' THEN COALESCE($8, now()) END), $11,
+			         $12, $13, $14, $15, $16, $17)
 			 ON CONFLICT (id) DO NOTHING`,
-			m.ID, m.OwnerID, m.Title, m.Description, m.DurationSeconds, string(m.Status), m.ManifestPath, nullTime(m.CreatedAt))
+			m.ID, m.OwnerID, m.Title, m.Description, m.DurationSeconds, string(m.Status), m.ManifestPath, nullTime(m.CreatedAt),
+			nullString(m.SourceObjectKey), nullTime(m.PublishedAt), m.FailureReason,
+			m.UploadContentType, m.UploadSizeBytes,
+			m.SourceVersionID, m.SourceETag, m.SourceSizeBytes, m.SourceContentType)
 		if err != nil {
 			return res, err
 		}

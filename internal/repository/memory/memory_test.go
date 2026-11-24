@@ -7,11 +7,13 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	"media-api/internal/repository"
 	"media-api/internal/repository/memory"
+	"media-api/internal/repository/repotest"
 )
 
 var now = time.Date(2026, 11, 18, 12, 0, 0, 0, time.UTC)
@@ -131,5 +133,113 @@ func TestLoadFile(t *testing.T) {
 func TestShippedExampleDatasetIsValid(t *testing.T) {
 	if _, err := memory.LoadFile("../../../deployments/data/example-data.json"); err != nil {
 		t.Fatalf("deployments/data/example-data.json: %v", err)
+	}
+}
+
+func TestWriterContract(t *testing.T) {
+	repotest.RunWriterContract(t, func(t *testing.T, ds memory.Dataset) repotest.WriteStore {
+		s, err := memory.New(ds)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	})
+}
+
+func TestLegacyDatasetsStayCompatible(t *testing.T) {
+	// The shipped example file predates the lifecycle fields.
+	s, err := memory.LoadFile(filepath.Join("..", "..", "..", "deployments", "data", "example-data.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := s.GetMedia(context.Background(), "vid-demo-001")
+	if err != nil || m.Status != repository.MediaStatusReady || !m.PublishedAt.Equal(m.CreatedAt) ||
+		m.SourceObjectKey != "" || m.FailureReason != "" {
+		t.Fatalf("legacy ready media = %+v %v", m, err)
+	}
+	sample, _ := memory.New(memory.SampleDataset())
+	if m, _ := sample.GetMedia(context.Background(), "vid-alice-003"); !m.PublishedAt.IsZero() {
+		t.Fatal("unpublished (processing) media got a publication time")
+	}
+}
+
+func TestNewRejectsInvalidLifecycleState(t *testing.T) {
+	base := func() memory.Dataset {
+		return memory.Dataset{Users: []repository.User{{ID: "u"}}}
+	}
+	cases := map[string]repository.Media{
+		"uploaded without key":    {ID: "m", OwnerID: "u", Title: "t", Status: repository.MediaStatusUploaded},
+		"failed without reason":   {ID: "m", OwnerID: "u", Title: "t", Status: repository.MediaStatusFailed},
+		"reason on ready":         {ID: "m", OwnerID: "u", Title: "t", Status: repository.MediaStatusReady, ManifestPath: "master.m3u8", FailureReason: "x"},
+		"published while pending": {ID: "m", OwnerID: "u", Title: "t", Status: repository.MediaStatusPendingUpload, PublishedAt: now},
+		"ready without manifest":  {ID: "m", OwnerID: "u", Title: "t", Status: repository.MediaStatusReady},
+		"bad source key":          {ID: "m", OwnerID: "u", Title: "t", Status: repository.MediaStatusUploaded, SourceObjectKey: "/abs"},
+		"unknown status":          {ID: "m", OwnerID: "u", Title: "t", Status: "deleted", ManifestPath: "master.m3u8"},
+		"empty title":             {ID: "m", OwnerID: "u", Status: repository.MediaStatusPendingUpload, UploadContentType: "video/mp4", UploadSizeBytes: 1},
+		"pending undeclared":      {ID: "m", OwnerID: "u", Title: "t", Status: repository.MediaStatusPendingUpload},
+		"uploaded unverified":     {ID: "m", OwnerID: "u", Title: "t", Status: repository.MediaStatusUploaded, SourceObjectKey: "k/x", UploadContentType: "video/mp4", UploadSizeBytes: 1},
+	}
+	for name, m := range cases {
+		ds := base()
+		ds.Media = []repository.Media{m}
+		if _, err := memory.New(ds); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+	ds := base()
+	ds.Media = []repository.Media{
+		uploadedMedia("a", "k/x"),
+		uploadedMedia("b", "k/x"),
+	}
+	if _, err := memory.New(ds); err == nil {
+		t.Error("duplicate source keys accepted")
+	}
+	ds.Media[1].SourceObjectKey = "k/y"
+	ds.Media = append(ds.Media, repository.Media{ID: "c", OwnerID: "u", Title: "t", Status: repository.MediaStatusPendingUpload,
+		UploadContentType: "video/webm", UploadSizeBytes: 10})
+	if _, err := memory.New(ds); err != nil {
+		t.Errorf("valid lifecycle dataset rejected: %v", err)
+	}
+}
+
+func uploadedMedia(id, key string) repository.Media {
+	return repository.Media{ID: id, OwnerID: "u", Title: "t", Status: repository.MediaStatusUploaded, SourceObjectKey: key,
+		UploadContentType: "video/mp4", UploadSizeBytes: 10,
+		SourceVersionID: "v-" + id, SourceETag: `"e-` + id + `"`, SourceSizeBytes: 10, SourceContentType: "video/mp4"}
+}
+
+// TestDatasetUploadFieldsRoundTrip checks the JSON names of the upload
+// fields and that legacy datasets (without them) still load unchanged.
+func TestDatasetUploadFieldsRoundTrip(t *testing.T) {
+	m := uploadedMedia("a", "uploads/a/source.mp4")
+	js, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range []string{`"uploadContentType":"video/mp4"`, `"uploadSizeBytes":10`, `"sourceVersionId":"v-a"`,
+		`"sourceEtag":"\"e-a\""`, `"sourceSizeBytes":10`, `"sourceContentType":"video/mp4"`} {
+		if !strings.Contains(string(js), field) {
+			t.Errorf("JSON %s lacks %s", js, field)
+		}
+	}
+	legacy, _ := json.Marshal(memory.SampleDataset().Media[0])
+	for _, field := range []string{"uploadContentType", "uploadSizeBytes", "sourceVersionId", "sourceEtag", "sourceSizeBytes", "sourceContentType"} {
+		if strings.Contains(string(legacy), field) {
+			t.Errorf("legacy media serializes empty %s", field)
+		}
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "data.json")
+	ds := memory.Dataset{Users: []repository.User{{ID: "u"}}, Media: []repository.Media{m}}
+	b, _ := json.Marshal(ds)
+	if err := os.WriteFile(path, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s, err := memory.LoadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := s.GetMedia(context.Background(), "a"); got != m {
+		t.Fatalf("round trip = %+v", got)
 	}
 }

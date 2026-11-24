@@ -33,6 +33,24 @@ All configuration comes from environment variables, which are validated together
 
 `media-api migrate` reads only `APP_ENV`, `DATABASE_URL` and the `DATABASE_*` settings. See the README section [PostgreSQL storage](../README.md#postgresql-storage).
 
+## Uploads (object storage)
+
+**Uploads are disabled by default** (`OBJECT_STORE_DRIVER=none`), and no `S3_*` setting is needed or read. These settings only prepare the private S3 upload workflow: no upload endpoint or S3 client uses them yet. They are separate from [Storage](#storage), which configures the metadata repository.
+
+| Variable | Default | Rules |
+|---|---|---|
+| `OBJECT_STORE_DRIVER` | `none` | `none` or `s3`. With `none`, any non-empty `S3_*` variable is an error, so a forgotten driver cannot leave settings that look effective but are ignored |
+| `S3_BUCKET` | — | **Required with `s3`.** Bucket name only, not an ARN or URL: 3–63 lowercase letters, digits and hyphens, starting and ending with a letter or digit. Reserved prefixes (`xn--`, `sthree-`, `amzn-s3-demo-`) and suffixes (`-s3alias`, `--ol-s3`, `--x-s3`, `--table-s3`) are rejected. Dotted names are rejected because presigned virtual-hosted HTTPS URLs fail TLS validation for them |
+| `S3_REGION` | `AWS_REGION` | **Required with `s3`**, set directly or through `AWS_REGION`. Valid region name, e.g. `eu-central-1` |
+| `S3_UPLOAD_PREFIX` | — | **Required with `s3`.** Key prefix for uploaded source files, e.g. `uploads`. Lowercase path segments, the same rules as `CLOUDFRONT_MEDIA_PATH_PREFIX`; surrounding slashes are trimmed. **Must not overlap `CLOUDFRONT_MEDIA_PATH_PREFIX` in either direction** (`media/uploads` and `media` overlap; `media-uploads` and `media` do not), so raw uploads never sit under a path CloudFront serves |
+| `S3_UPLOAD_URL_TTL_SECONDS` | `900` | 60–3600. Lifetime of a presigned upload URL |
+| `S3_UPLOAD_MAX_BYTES` | `2147483648` (2 GiB) | 1048576 (1 MiB) to 5368709120 (5 GiB, the single-PUT limit of S3) |
+| `S3_UPLOAD_CONTENT_TYPES` | `video/mp4,video/quicktime,video/webm` | Comma-separated subset of that list (case-insensitive, no duplicates). It can narrow the allow-list, never extend it |
+| `S3_EXPECTED_BUCKET_OWNER` | — | **Required with `s3` outside `APP_ENV=local`.** 12-digit AWS account ID that owns `S3_BUCKET` (`099989192901` for dev). Sent on every S3 request and signed into presigned uploads, so S3 rejects them if the bucket belongs to another account. May be omitted locally (for example with an emulator) |
+| `S3_ENDPOINT_URL` | empty (AWS) | **Local only**: endpoint of an S3-compatible emulator, e.g. `http://localhost:9000`. Rejected for every other `APP_ENV`. `http(s)://host[:port]` only, with no credentials, path, query or fragment |
+
+AWS credentials for S3 come from the standard SDK credential chain, like Secrets Manager (see [AWS](#aws)); they are never configuration values.
+
 ## JWT
 
 | Variable | Default | Rules |
@@ -72,7 +90,7 @@ Examples of `JWT_JWKS_URL`:
 
 | Variable | Default | Rules |
 |---|---|---|
-| `AWS_REGION` | empty | Valid region name; required for `secretsmanager` (`eu-central-1`) |
+| `AWS_REGION` | empty | Valid region name; required for `secretsmanager` (`eu-central-1`). Also the default for `S3_REGION` |
 | `AWS_SECRET_NAME` | empty | Secret name or ARN holding the PEM; required for `secretsmanager` |
 
 AWS credentials come from the standard SDK chain (ECS task role, IRSA/EKS Pod Identity, or the environment). **No AWS credentials are read from application config, and unit tests need none.**

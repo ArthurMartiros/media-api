@@ -154,7 +154,7 @@ Repeating either parameter is rejected.
 }
 ```
 
-`access` is `owner` or `shared`. Owner IDs, manifest paths and storage locations are never exposed. Status codes: 200, 400, 401, 429.
+`access` is `owner` or `shared`. `status` is one of `pending_upload`, `uploaded`, `processing`, `ready` or `failed`; only `ready` media is playable (`playbackAvailable`), and `disabled` media is never returned. Owner IDs, manifest paths, source object keys, failure reasons and storage locations are never exposed. Status codes: 200, 400, 401, 429.
 
 ## `GET /v1/media/{mediaID}`
 
@@ -201,7 +201,7 @@ Cookie values are only ever sent in `Set-Cookie` headers, never in the JSON body
 | 400 | Invalid `mediaID` or body |
 | 401 | Not authenticated |
 | 404 | Media missing or not authorized (no cookies set) |
-| 409 | Caller may view the media but it is still processing |
+| 409 | Caller may view the media but it is not `ready` (not yet uploaded, processing, or failed) |
 | 413 / 415 | Body too large / wrong content type |
 | 429 | Per-IP or per-user rate limit |
 

@@ -26,13 +26,16 @@ type Dataset struct {
 	Grants []repository.Grant `json:"grants"`
 }
 
-// Store implements repository.UserRepository, MediaRepository,
-// AccessRepository and Pinger.
+// Store implements repository.Store and repository.MediaWriter. Writes are
+// serialized by mu, which makes each one atomic.
 type Store struct {
 	mu     sync.RWMutex
 	users  map[string]repository.User
 	media  map[string]repository.Media
 	grants map[grantKey]repository.Grant
+	// sourceKeys maps each recorded source object key to its media ID; keys
+	// are unique like the database's unique index.
+	sourceKeys map[string]string
 	// sortedMediaIDs keeps listing deterministic.
 	sortedMediaIDs []string
 }
@@ -44,14 +47,17 @@ var (
 	_ repository.MediaRepository  = (*Store)(nil)
 	_ repository.AccessRepository = (*Store)(nil)
 	_ repository.Pinger           = (*Store)(nil)
+	_ repository.Store            = (*Store)(nil)
+	_ repository.MediaWriter      = (*Store)(nil)
 )
 
 // New validates ds and builds a Store.
 func New(ds Dataset) (*Store, error) {
 	s := &Store{
-		users:  make(map[string]repository.User, len(ds.Users)),
-		media:  make(map[string]repository.Media, len(ds.Media)),
-		grants: make(map[grantKey]repository.Grant, len(ds.Grants)),
+		users:      make(map[string]repository.User, len(ds.Users)),
+		media:      make(map[string]repository.Media, len(ds.Media)),
+		grants:     make(map[grantKey]repository.Grant, len(ds.Grants)),
+		sourceKeys: make(map[string]string),
 	}
 	var errs []error
 	for _, u := range ds.Users {
@@ -65,20 +71,27 @@ func New(ds Dataset) (*Store, error) {
 		s.users[u.ID] = u
 	}
 	for _, m := range ds.Media {
-		switch {
-		case !security.ValidMediaID(m.ID):
+		m = repository.WithLegacyDefaults(m)
+		m.CreatedAt = repository.NormalizeTime(m.CreatedAt)
+		m.PublishedAt = repository.NormalizeTime(m.PublishedAt)
+		if !security.ValidMediaID(m.ID) {
 			errs = append(errs, fmt.Errorf("media %q: invalid id", m.ID))
 			continue
-		case !security.ValidManifestPath(m.ManifestPath):
-			errs = append(errs, fmt.Errorf("media %q: invalid manifestPath", m.ID))
-		case m.Status != repository.MediaStatusReady && m.Status != repository.MediaStatusProcessing && m.Status != repository.MediaStatusDisabled:
-			errs = append(errs, fmt.Errorf("media %q: invalid status %q", m.ID, m.Status))
+		}
+		if err := repository.ValidateMedia(m); err != nil {
+			errs = append(errs, err)
 		}
 		if _, ok := s.users[m.OwnerID]; !ok {
 			errs = append(errs, fmt.Errorf("media %q: unknown owner %q", m.ID, m.OwnerID))
 		}
 		if _, dup := s.media[m.ID]; dup {
 			errs = append(errs, fmt.Errorf("duplicate media %q", m.ID))
+		}
+		if m.SourceObjectKey != "" {
+			if other, dup := s.sourceKeys[m.SourceObjectKey]; dup {
+				errs = append(errs, fmt.Errorf("media %q: source object key already used by %q", m.ID, other))
+			}
+			s.sourceKeys[m.SourceObjectKey] = m.ID
 		}
 		s.media[m.ID] = m
 	}
@@ -128,8 +141,9 @@ func ReadDatasetFile(path string) (Dataset, error) {
 	return ds, nil
 }
 
-// Validate applies the same integrity rules as New (valid IDs, manifest
-// paths and statuses; known owners and grant targets; no duplicates).
+// Validate applies the same integrity rules as New (repository.ValidateMedia
+// for every media record; known owners and grant targets; no duplicate IDs
+// or source object keys).
 func (ds Dataset) Validate() error {
 	_, err := New(ds)
 	return err
@@ -207,3 +221,59 @@ func (s *Store) ListAccessibleMediaIDs(ctx context.Context, userID, afterID stri
 
 // Ping implements repository.Pinger.
 func (s *Store) Ping(ctx context.Context) error { return ctx.Err() }
+
+// CreateMedia implements repository.MediaWriter.
+func (s *Store) CreateMedia(ctx context.Context, m repository.Media) (repository.Media, error) {
+	if err := ctx.Err(); err != nil {
+		return repository.Media{}, err
+	}
+	m, err := repository.NewPendingMedia(m)
+	if err != nil {
+		return repository.Media{}, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.users[m.OwnerID]; !ok {
+		return repository.Media{}, fmt.Errorf("%w: owner does not exist", repository.ErrInvalidMedia)
+	}
+	if _, dup := s.media[m.ID]; dup {
+		return repository.Media{}, fmt.Errorf("%w: media %q already exists", repository.ErrConflict, m.ID)
+	}
+	s.media[m.ID] = m
+	i, _ := slices.BinarySearch(s.sortedMediaIDs, m.ID)
+	s.sortedMediaIDs = slices.Insert(s.sortedMediaIDs, i, m.ID)
+	return m, nil
+}
+
+// TransitionMedia implements repository.MediaWriter.
+func (s *Store) TransitionMedia(ctx context.Context, t repository.MediaTransition) (repository.Media, error) {
+	if err := ctx.Err(); err != nil {
+		return repository.Media{}, err
+	}
+	if err := t.Validate(); err != nil {
+		return repository.Media{}, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cur, ok := s.media[t.MediaID]
+	if !ok {
+		return repository.Media{}, repository.ErrNotFound
+	}
+	next, err := repository.ApplyTransition(cur, t)
+	if err != nil {
+		return repository.Media{}, err
+	}
+	if next.SourceObjectKey != "" {
+		if other, used := s.sourceKeys[next.SourceObjectKey]; used && other != next.ID {
+			return repository.Media{}, fmt.Errorf("%w: source object key is already recorded for another media item", repository.ErrConflict)
+		}
+	}
+	if cur.SourceObjectKey != "" && cur.SourceObjectKey != next.SourceObjectKey {
+		delete(s.sourceKeys, cur.SourceObjectKey)
+	}
+	if next.SourceObjectKey != "" {
+		s.sourceKeys[next.SourceObjectKey] = next.ID
+	}
+	s.media[next.ID] = next
+	return next, nil
+}

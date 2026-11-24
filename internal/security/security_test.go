@@ -172,3 +172,22 @@ func TestValidManifestPath(t *testing.T) {
 		}
 	}
 }
+
+func TestValidObjectKey(t *testing.T) {
+	good := []string{"uploads/vid-1/source.mp4", "source.mov", "a/b/c_d-e.f", strings.Repeat("a", 255)}
+	bad := []string{
+		"", "/uploads/x.mp4", "uploads/", "uploads//x.mp4", "uploads/../x.mp4", "uploads/a..b",
+		"./x", "uploads/.hidden", "uploads/*", "uploads/x?y", "up loads/x", "uploads/%2e", `uploads\x`,
+		"uploads/é.mp4", strings.Repeat("a", 256), strings.Repeat("a/", 512) + "a",
+	}
+	for _, k := range good {
+		if !security.ValidObjectKey(k) {
+			t.Errorf("%q rejected", k)
+		}
+	}
+	for _, k := range bad {
+		if security.ValidObjectKey(k) {
+			t.Errorf("%q accepted", k)
+		}
+	}
+}

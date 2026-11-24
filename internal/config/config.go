@@ -51,6 +51,9 @@ type Config struct {
 	AWS        AWSConfig
 	RateLimit  RateLimitConfig
 	Storage    StorageConfig
+	// ObjectStore configures media uploads (disabled by default). It is
+	// separate from Storage, which configures the metadata repository.
+	ObjectStore ObjectStoreConfig
 }
 
 // AppConfig holds HTTP server and general settings.
@@ -169,6 +172,7 @@ func Load(lookup LookupFunc) (*Config, error) {
 	cfg.RateLimit.IPBurst = p.integer("RATE_LIMIT_IP_BURST", 40)
 
 	cfg.Storage = parseStorage(p, cfg.App.Env)
+	cfg.ObjectStore = parseObjectStore(p, cfg.AWS.Region)
 
 	if err := errors.Join(append(p.errs, cfg.Validate())...); err != nil {
 		return nil, err
@@ -302,6 +306,8 @@ func (c *Config) Validate() error {
 		add("AWS_REGION %q is not a valid region name", c.AWS.Region)
 	}
 
+	validateObjectStore(c.ObjectStore, c.App.Env, cf.MediaPathPrefix, c.AWS.Region, add, &errs)
+
 	if c.RateLimit.PlaybackPerMinute < 1 || c.RateLimit.PlaybackBurst < 1 {
 		add("RATE_LIMIT_PLAYBACK_PER_MINUTE and RATE_LIMIT_PLAYBACK_BURST must be positive")
 	}
@@ -410,6 +416,19 @@ func (p *parser) integer(key string, def int) int {
 		return def
 	}
 	n, err := strconv.Atoi(v)
+	if err != nil {
+		p.errs = append(p.errs, fmt.Errorf("%s must be an integer", key))
+		return def
+	}
+	return n
+}
+
+func (p *parser) int64(key string, def int64) int64 {
+	v := p.str(key, "")
+	if v == "" {
+		return def
+	}
+	n, err := strconv.ParseInt(v, 10, 64)
 	if err != nil {
 		p.errs = append(p.errs, fmt.Errorf("%s must be an integer", key))
 		return def
