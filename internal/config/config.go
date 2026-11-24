@@ -306,7 +306,7 @@ func (c *Config) Validate() error {
 		add("AWS_REGION %q is not a valid region name", c.AWS.Region)
 	}
 
-	validateObjectStore(c.ObjectStore, c.App.Env, cf.MediaPathPrefix, c.AWS.Region, add, &errs)
+	validateObjectStore(c.ObjectStore, c.App.Env, c.Storage.Driver, cf.MediaPathPrefix, c.AWS.Region, add, &errs)
 
 	if c.RateLimit.PlaybackPerMinute < 1 || c.RateLimit.PlaybackBurst < 1 {
 		add("RATE_LIMIT_PLAYBACK_PER_MINUTE and RATE_LIMIT_PLAYBACK_BURST must be positive")

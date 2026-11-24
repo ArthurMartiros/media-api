@@ -113,7 +113,7 @@ func staticStore(t *testing.T) *Store {
 	client := awss3.NewFromConfig(cfg, func(o *awss3.Options) {
 		o.RequestChecksumCalculation = aws.RequestChecksumCalculationWhenRequired
 	})
-	s, err := NewWithClients(client, awss3.NewPresignClient(client), Bucket{Name: testBucket}, testPolicy(t))
+	s, err := newWithClients(client, awss3.NewPresignClient(client), Bucket{Name: testBucket}, testPolicy(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -293,7 +293,7 @@ func goodPresignOutput() *v4.PresignedHTTPRequest {
 
 func TestPresignPassesPolicyAndInputs(t *testing.T) {
 	p := &countingPresigner{out: goodPresignOutput()}
-	s, _ := NewWithClients(&fakeHead{}, p, Bucket{Name: testBucket}, testPolicy(t))
+	s, _ := newWithClients(&fakeHead{}, p, Bucket{Name: testBucket}, testPolicy(t))
 	put, err := s.PresignPut(context.Background(), putRequest())
 	if err != nil {
 		t.Fatal(err)
@@ -312,7 +312,7 @@ func TestPresignPassesPolicyAndInputs(t *testing.T) {
 
 func TestPresignValidatesBeforeSigning(t *testing.T) {
 	p := &countingPresigner{out: goodPresignOutput()}
-	s, _ := NewWithClients(&fakeHead{}, p, Bucket{Name: testBucket}, testPolicy(t))
+	s, _ := newWithClients(&fakeHead{}, p, Bucket{Name: testBucket}, testPolicy(t))
 	for name, req := range map[string]objectstore.PutRequest{
 		"arbitrary key":   {Key: "anything/at/all.mp4", ContentType: testMediaType, ContentLength: 1},
 		"served path":     {Key: "media/vid-1/master.m3u8", ContentType: testMediaType, ContentLength: 1},
@@ -358,7 +358,7 @@ func TestPresignRejectsUnexpectedSDKOutput(t *testing.T) {
 	for name, mutate := range cases {
 		out := goodPresignOutput()
 		mutate(out)
-		s, _ := NewWithClients(&fakeHead{}, &countingPresigner{out: out}, Bucket{Name: testBucket}, testPolicy(t))
+		s, _ := newWithClients(&fakeHead{}, &countingPresigner{out: out}, Bucket{Name: testBucket}, testPolicy(t))
 		_, err := s.PresignPut(context.Background(), putRequest())
 		if err == nil || !strings.Contains(err.Error(), "presigned request rejected") {
 			t.Errorf("%s: err = %v", name, err)
@@ -367,11 +367,11 @@ func TestPresignRejectsUnexpectedSDKOutput(t *testing.T) {
 			t.Errorf("%s: error leaks the URL: %v", name, err)
 		}
 	}
-	s, _ := NewWithClients(&fakeHead{}, &countingPresigner{out: nil}, Bucket{Name: testBucket}, testPolicy(t))
+	s, _ := newWithClients(&fakeHead{}, &countingPresigner{out: nil}, Bucket{Name: testBucket}, testPolicy(t))
 	if _, err := s.PresignPut(context.Background(), putRequest()); err == nil {
 		t.Error("nil SDK output accepted")
 	}
-	s, _ = NewWithClients(&fakeHead{}, &countingPresigner{err: errors.New("no credentials")}, Bucket{Name: testBucket}, testPolicy(t))
+	s, _ = newWithClients(&fakeHead{}, &countingPresigner{err: errors.New("no credentials")}, Bucket{Name: testBucket}, testPolicy(t))
 	if _, err := s.PresignPut(context.Background(), putRequest()); err == nil || !strings.Contains(err.Error(), "presign upload") {
 		t.Errorf("SDK error: %v", err)
 	}
@@ -383,7 +383,7 @@ func TestHeadMapping(t *testing.T) {
 		ContentLength: aws.Int64(testLength), ContentType: aws.String(testMediaType), ETag: aws.String(`"abc123"`),
 		VersionId: aws.String("3HL4kqtJlcpXroDTDmJ+rmSpXd3dIbrHY"), LastModified: &modified,
 	}}
-	s, _ := NewWithClients(h, &countingPresigner{}, Bucket{Name: testBucket}, testPolicy(t))
+	s, _ := newWithClients(h, &countingPresigner{}, Bucket{Name: testBucket}, testPolicy(t))
 	got, err := s.Head(context.Background(), testKey)
 	want := objectstore.ObjectInfo{Key: testKey, Size: testLength, ContentType: testMediaType, ETag: `"abc123"`,
 		VersionID: "3HL4kqtJlcpXroDTDmJ+rmSpXd3dIbrHY", LastModified: modified.UTC()}
@@ -427,7 +427,7 @@ func TestHeadErrors(t *testing.T) {
 	}
 	for name, c := range cases {
 		h := &fakeHead{err: c.err}
-		s, _ := NewWithClients(h, &countingPresigner{}, Bucket{Name: testBucket}, testPolicy(t))
+		s, _ := newWithClients(h, &countingPresigner{}, Bucket{Name: testBucket}, testPolicy(t))
 		_, err := s.Head(context.Background(), testKey)
 		if c.want != nil && !errors.Is(err, c.want) {
 			t.Errorf("%s: err = %v, want %v", name, err, c.want)
@@ -436,7 +436,7 @@ func TestHeadErrors(t *testing.T) {
 			t.Errorf("%s: err = %v", name, err)
 		}
 	}
-	s, _ := NewWithClients(&fakeHead{err: responseError(http.StatusInternalServerError)}, &countingPresigner{}, Bucket{Name: testBucket}, testPolicy(t))
+	s, _ := newWithClients(&fakeHead{err: responseError(http.StatusInternalServerError)}, &countingPresigner{}, Bucket{Name: testBucket}, testPolicy(t))
 	_, err := s.Head(context.Background(), testKey)
 	if err == nil || errors.Is(err, objectstore.ErrNotFound) || errors.Is(err, objectstore.ErrAccessDenied) || !strings.Contains(err.Error(), "500") {
 		t.Fatalf("server error: %v", err)
@@ -444,7 +444,7 @@ func TestHeadErrors(t *testing.T) {
 
 	// Invalid keys never reach S3; cancelled contexts are reported as such.
 	h := &fakeHead{out: &awss3.HeadObjectOutput{ContentLength: aws.Int64(1)}}
-	s, _ = NewWithClients(h, &countingPresigner{}, Bucket{Name: testBucket}, testPolicy(t))
+	s, _ = newWithClients(h, &countingPresigner{}, Bucket{Name: testBucket}, testPolicy(t))
 	for _, k := range []string{"", "media/vid-1/master.m3u8", "uploads/vid-1/../x/source.mp4", "uploads/vid-1/source.exe", "/uploads/vid-1/source.mp4"} {
 		if _, err := s.Head(context.Background(), k); !errors.Is(err, objectstore.ErrInvalidKey) {
 			t.Errorf("Head(%q): %v", k, err)
@@ -666,24 +666,24 @@ func TestConstructorValidation(t *testing.T) {
 	}
 	p := testPolicy(t)
 	for name, f := range map[string]func() (*Store, error){
-		"nil head":      func() (*Store, error) { return NewWithClients(nil, &countingPresigner{}, Bucket{Name: testBucket}, p) },
-		"nil presigner": func() (*Store, error) { return NewWithClients(&fakeHead{}, nil, Bucket{Name: testBucket}, p) },
-		"empty bucket":  func() (*Store, error) { return NewWithClients(&fakeHead{}, &countingPresigner{}, Bucket{}, p) },
+		"nil head":      func() (*Store, error) { return newWithClients(nil, &countingPresigner{}, Bucket{Name: testBucket}, p) },
+		"nil presigner": func() (*Store, error) { return newWithClients(&fakeHead{}, nil, Bucket{Name: testBucket}, p) },
+		"empty bucket":  func() (*Store, error) { return newWithClients(&fakeHead{}, &countingPresigner{}, Bucket{}, p) },
 		"bucket path": func() (*Store, error) {
-			return NewWithClients(&fakeHead{}, &countingPresigner{}, Bucket{Name: "a/b"}, p)
+			return newWithClients(&fakeHead{}, &countingPresigner{}, Bucket{Name: "a/b"}, p)
 		},
 		"zero policy": func() (*Store, error) {
-			return NewWithClients(&fakeHead{}, &countingPresigner{}, Bucket{Name: testBucket}, objectstore.Policy{})
+			return newWithClients(&fakeHead{}, &countingPresigner{}, Bucket{Name: testBucket}, objectstore.Policy{})
 		},
 		"bucket a query": func() (*Store, error) {
-			return NewWithClients(&fakeHead{}, &countingPresigner{}, Bucket{Name: "a?b"}, p)
+			return newWithClients(&fakeHead{}, &countingPresigner{}, Bucket{Name: "a?b"}, p)
 		},
 	} {
 		if _, err := f(); err == nil {
 			t.Errorf("%s: accepted", name)
 		}
 	}
-	s, err := NewWithClients(&fakeHead{}, &countingPresigner{}, Bucket{Name: testBucket}, p)
+	s, err := newWithClients(&fakeHead{}, &countingPresigner{}, Bucket{Name: testBucket}, p)
 	if err != nil || s.Policy().Prefix() != "uploads" || !slices.Equal(s.Policy().ContentTypes(), config.UploadContentTypes()) {
 		t.Fatalf("store = %+v %v", s, err)
 	}
@@ -697,7 +697,7 @@ func ownerStore(t *testing.T, owner string) *Store {
 	client := awss3.NewFromConfig(cfg, func(o *awss3.Options) {
 		o.RequestChecksumCalculation = aws.RequestChecksumCalculationWhenRequired
 	})
-	s, err := NewWithClients(client, awss3.NewPresignClient(client), Bucket{Name: testBucket, ExpectedOwner: owner}, testPolicy(t))
+	s, err := newWithClients(client, awss3.NewPresignClient(client), Bucket{Name: testBucket, ExpectedOwner: owner}, testPolicy(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -772,7 +772,7 @@ func TestPresignRejectsMissingOrUnexpectedOwner(t *testing.T) {
 		out := goodPresignOutput()
 		c.mutate(out)
 		p := &countingPresigner{out: out}
-		s, err := NewWithClients(&fakeHead{}, p, Bucket{Name: testBucket, ExpectedOwner: c.configured}, testPolicy(t))
+		s, err := newWithClients(&fakeHead{}, p, Bucket{Name: testBucket, ExpectedOwner: c.configured}, testPolicy(t))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -792,7 +792,7 @@ func TestPresignRejectsMissingOrUnexpectedOwner(t *testing.T) {
 func TestHeadSendsExpectedBucketOwner(t *testing.T) {
 	for _, owner := range []string{testOwner, ""} {
 		h := &fakeHead{out: &awss3.HeadObjectOutput{ContentLength: aws.Int64(1)}}
-		s, _ := NewWithClients(h, &countingPresigner{}, Bucket{Name: testBucket, ExpectedOwner: owner}, testPolicy(t))
+		s, _ := newWithClients(h, &countingPresigner{}, Bucket{Name: testBucket, ExpectedOwner: owner}, testPolicy(t))
 		if _, err := s.Head(context.Background(), testKey); err != nil {
 			t.Fatal(err)
 		}
@@ -839,7 +839,7 @@ func TestConstructorRejectsBadOwnerAndOverlap(t *testing.T) {
 	isolateAWSEnv(t)
 	p := testPolicy(t)
 	for _, owner := range []string{"1", "12345678901a", "arn:aws:iam::099989192901:root", " 099989192901"} {
-		if _, err := NewWithClients(&fakeHead{}, &countingPresigner{}, Bucket{Name: testBucket, ExpectedOwner: owner}, p); err == nil {
+		if _, err := newWithClients(&fakeHead{}, &countingPresigner{}, Bucket{Name: testBucket, ExpectedOwner: owner}, p); err == nil {
 			t.Errorf("owner %q accepted", owner)
 		}
 	}

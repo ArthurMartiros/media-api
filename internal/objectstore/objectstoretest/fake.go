@@ -1,6 +1,11 @@
 // Package objectstoretest provides a deterministic, concurrency-safe
 // in-memory objectstore.Store for unit and service tests.
 //
+// TEST-ONLY: it must never be used in production wiring. It stores nothing
+// durably, issues URLs that cannot reach any server, enforces no bucket
+// ownership and performs no authentication. Production code must build
+// its store with s3.New(ctx, cfg) from validated configuration.
+//
 // The fake enforces the same policy checks as the real adapters and also
 // simulates the client side of a presigned upload (Upload), including the
 // signature binding of method, content type, content length and expiry, so

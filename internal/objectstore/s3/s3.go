@@ -103,7 +103,7 @@ func newStore(ctx context.Context, cfg config.S3Config, policy objectstore.Polic
 		return nil, err
 	}
 	client := awss3.NewFromConfig(awsCfg, optFns...)
-	return NewWithClients(client, awss3.NewPresignClient(client), Bucket{Name: cfg.Bucket, ExpectedOwner: cfg.ExpectedBucketOwner}, policy)
+	return newWithClients(client, awss3.NewPresignClient(client), Bucket{Name: cfg.Bucket, ExpectedOwner: cfg.ExpectedBucketOwner}, policy)
 }
 
 // clientConfig returns the SDK configuration and S3 client options for cfg.
@@ -148,8 +148,12 @@ func clientConfig(ctx context.Context, cfg config.S3Config) (aws.Config, []func(
 	}}, nil
 }
 
-// NewWithClients wraps existing SDK clients (for tests and custom wiring).
-func NewWithClients(head HeadAPI, presign PresignAPI, bucket Bucket, policy objectstore.Policy) (*Store, error) {
+// newWithClients wraps SDK clients for the bucket and policy chosen by
+// New. It is deliberately unexported: the only way to obtain a Store from
+// another package is New(ctx, cfg), which takes the bucket, region,
+// endpoint and expected owner from validated configuration. Package tests
+// use it to substitute fake clients.
+func newWithClients(head HeadAPI, presign PresignAPI, bucket Bucket, policy objectstore.Policy) (*Store, error) {
 	if head == nil || presign == nil {
 		return nil, errors.New("objectstore/s3: clients are required")
 	}

@@ -31,6 +31,14 @@ const (
 	CodeRateLimited        = "rate_limited"
 	CodeInternal           = "internal_error"
 	CodeServiceUnavailable = "service_unavailable"
+
+	// Upload workflow codes.
+	CodeUnsupportedContentType = "unsupported_content_type"
+	CodeInvalidUploadSize      = "invalid_upload_size"
+	CodeInvalidState           = "invalid_state"
+	CodeUploadIncomplete       = "upload_incomplete"
+	CodeUploadMismatch         = "upload_mismatch"
+	CodePendingUploadLimit     = "pending_upload_limit"
 )
 
 // Envelope is the top-level JSON document.

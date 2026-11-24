@@ -232,16 +232,78 @@ func (s *Store) CreateMedia(ctx context.Context, m repository.Media) (repository
 	if err != nil {
 		return repository.Media{}, err
 	}
-	_, err = s.db.ExecContext(ctx,
+	if err := insertMedia(ctx, s.db, m); err != nil {
+		return repository.Media{}, err
+	}
+	return m, nil
+}
+
+// pendingLockClass namespaces the per-owner advisory locks taken by
+// CreatePendingUpload ("medi"). Two-key advisory locks do not share a key
+// space with the single-key migration lock.
+const pendingLockClass = 0x6d656469
+
+// CreatePendingUpload implements repository.MediaWriter. A transaction-level
+// advisory lock per owner serializes concurrent creations for that owner
+// across every process using the database, so the count and the insert
+// cannot be raced past the limit. The lock is released at commit or
+// rollback.
+func (s *Store) CreatePendingUpload(ctx context.Context, m repository.Media, limit int) (_ repository.Media, err error) {
+	if err := ctx.Err(); err != nil {
+		return repository.Media{}, err
+	}
+	if limit < 1 {
+		return repository.Media{}, fmt.Errorf("%w: pending upload limit must be positive", repository.ErrInvalidMedia)
+	}
+	m, err = repository.NewPendingMedia(m)
+	if err != nil {
+		return repository.Media{}, err
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return repository.Media{}, mapErr("create pending upload: begin", err)
+	}
+	defer func() {
+		if err != nil {
+			_ = tx.Rollback()
+		}
+	}()
+	if _, err = tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock($1, hashtext($2))`, pendingLockClass, m.OwnerID); err != nil {
+		return repository.Media{}, mapErr("create pending upload: lock", err)
+	}
+	var pending int
+	if err = tx.QueryRowContext(ctx,
+		`SELECT count(*) FROM media WHERE owner_id = $1 AND status = 'pending_upload'`, m.OwnerID).Scan(&pending); err != nil {
+		return repository.Media{}, mapErr("create pending upload: count", err)
+	}
+	if pending >= limit {
+		err = repository.ErrPendingUploadLimit
+		return repository.Media{}, err
+	}
+	if err = insertMedia(ctx, tx, m); err != nil {
+		return repository.Media{}, err
+	}
+	if err = tx.Commit(); err != nil {
+		return repository.Media{}, mapErr("create pending upload: commit", err)
+	}
+	return m, nil
+}
+
+type execer interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}
+
+func insertMedia(ctx context.Context, db execer, m repository.Media) error {
+	_, err := db.ExecContext(ctx,
 		`INSERT INTO media (id, owner_id, title, description, duration_seconds, status, manifest_path, created_at, updated_at,
 		                    upload_content_type, upload_size_bytes)
 		 VALUES ($1, $2, $3, $4, $5, $6, '', $7, $7, $8, $9)`,
 		m.ID, m.OwnerID, m.Title, m.Description, m.DurationSeconds, string(m.Status), m.CreatedAt,
 		m.UploadContentType, m.UploadSizeBytes)
 	if err != nil {
-		return repository.Media{}, mapWriteErr("create media", err)
+		return mapWriteErr("create media", err)
 	}
-	return m, nil
+	return nil
 }
 
 // TransitionMedia implements repository.MediaWriter. The row is locked for

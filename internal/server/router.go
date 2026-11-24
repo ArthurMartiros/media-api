@@ -5,6 +5,7 @@ package server
 import (
 	"log/slog"
 	"net/http"
+	"strings"
 	"time"
 
 	"golang.org/x/time/rate"
@@ -29,6 +30,11 @@ type RouterOptions struct {
 	IPBurst           int
 	PlaybackPerMinute int
 	PlaybackBurst     int
+	// UploadLimits, if set, runs on every upload route after
+	// authentication (so it can key on the subject). It is the extension
+	// point for a shared, cross-replica per-subject limiter; none is
+	// configured today (see docs/SECURITY.md).
+	UploadLimits middleware.Middleware
 }
 
 // NewRouter builds the complete HTTP handler.
@@ -50,13 +56,19 @@ func NewRouter(o RouterOptions) http.Handler {
 	}
 
 	mux := http.NewServeMux()
+	// route registers method+path; every path also gets one JSON 405
+	// handler listing all methods registered for it.
+	var paths []string
+	allowed := map[string][]string{}
 	route := func(method, path string, handler http.Handler) {
 		mux.Handle(method+" "+path, handler)
-		allow := method
-		if method == http.MethodGet {
-			allow = "GET, HEAD"
+		if _, seen := allowed[path]; !seen {
+			paths = append(paths, path)
 		}
-		mux.Handle(path, handlers.MethodNotAllowed(allow))
+		allowed[path] = append(allowed[path], method)
+		if method == http.MethodGet {
+			allowed[path] = append(allowed[path], http.MethodHead)
+		}
 	}
 
 	route(http.MethodGet, "/healthz", http.HandlerFunc(h.Healthz))
@@ -70,6 +82,24 @@ func NewRouter(o RouterOptions) http.Handler {
 		middleware.Authenticate(o.Verifier, o.Logger),
 		middleware.RateLimit(playbackLimiter, middleware.SubjectKey),
 	))
+	if h.Uploads != nil {
+		upload := func(hf http.HandlerFunc) http.Handler {
+			mws := []middleware.Middleware{
+				middleware.RateLimit(ipLimiter, func(r *http.Request) string { return "ip:" + o.ClientIP.ClientIP(r) }),
+				middleware.Authenticate(o.Verifier, o.Logger),
+			}
+			if o.UploadLimits != nil {
+				mws = append(mws, o.UploadLimits)
+			}
+			return middleware.Chain(hf, mws...)
+		}
+		route(http.MethodPost, "/v1/media", upload(h.CreateUpload))
+		route(http.MethodPost, "/v1/media/{mediaID}/upload-url", upload(h.IssueUploadURL))
+		route(http.MethodPost, "/v1/media/{mediaID}/complete", upload(h.CompleteUpload))
+	}
+	for _, path := range paths {
+		mux.Handle(path, handlers.MethodNotAllowed(strings.Join(allowed[path], ", ")))
+	}
 	mux.HandleFunc("/", handlers.NotFound)
 
 	return middleware.Chain(mux,

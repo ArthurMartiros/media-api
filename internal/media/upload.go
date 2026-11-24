@@ -50,6 +50,9 @@ var (
 	// ErrUploadMismatch: the stored object differs from the declared upload
 	// or cannot be verified (conflict). The media stays pending_upload.
 	ErrUploadMismatch = errors.New("uploaded object does not match the declared upload")
+	// ErrTooManyPendingUploads: the caller already has the configured
+	// maximum of media items awaiting an upload (S3_MAX_PENDING_UPLOADS).
+	ErrTooManyPendingUploads = errors.New("too many uploads are pending")
 	// ErrUploadUnavailable: object storage did not answer in time or failed
 	// (service unavailable). Timeouts also match context.DeadlineExceeded.
 	ErrUploadUnavailable = errors.New("object storage is temporarily unavailable")
@@ -93,6 +96,7 @@ type UploadService struct {
 	now         func() time.Time
 	newID       func() (string, error)
 	headTimeout time.Duration
+	maxPending  int
 	// allowUnversioned is cfg.IsLocal(): only local development may accept
 	// objects without a version ID (unversioned emulator buckets).
 	allowUnversioned bool
@@ -132,6 +136,7 @@ func NewUploadService(cfg *config.Config, d UploadDeps) (*UploadService, error) 
 	return &UploadService{
 		media: d.Media, writer: d.Writer, authz: d.Authz, store: d.Store, policy: got,
 		logger: d.Logger, now: d.Now, newID: d.NewID, headTimeout: d.HeadTimeout,
+		maxPending:       cfg.ObjectStore.S3.MaxPendingUploads,
 		allowUnversioned: cfg.IsLocal(),
 	}, nil
 }
@@ -207,14 +212,9 @@ func (s *UploadService) CreateUpload(ctx context.Context, p *auth.Principal, req
 	if p == nil {
 		return UploadResult{}, ErrUnauthenticated
 	}
-	switch {
-	case strings.TrimSpace(req.Title) == "" || len([]rune(req.Title)) > repository.MaxTitleLength:
-		return UploadResult{}, fmt.Errorf("%w: title must be 1-%d characters", ErrInvalidUpload, repository.MaxTitleLength)
-	case !s.policy.Allows(req.ContentType):
-		return UploadResult{}, ErrUnsupportedContentType
-	case req.SizeBytes < 1 || req.SizeBytes > s.policy.MaxBytes():
-		return UploadResult{}, fmt.Errorf("%w: size must be between 1 and %d bytes", ErrInvalidUploadSize, s.policy.MaxBytes())
-	}
+	// Authorize before looking at the request: unregistered or disabled
+	// callers always get ErrForbidden, whatever they send, and learn
+	// nothing about the upload policy.
 	d, err := s.authz.AuthorizeCreate(ctx, p.Subject)
 	if err != nil {
 		return UploadResult{}, err
@@ -223,6 +223,14 @@ func (s *UploadService) CreateUpload(ctx context.Context, p *auth.Principal, req
 		s.logger.InfoContext(ctx, "media creation denied", slog.String("subject", p.Subject), slog.String("reason", string(d.Reason)))
 		return UploadResult{}, ErrForbidden
 	}
+	switch {
+	case strings.TrimSpace(req.Title) == "" || len([]rune(req.Title)) > repository.MaxTitleLength:
+		return UploadResult{}, fmt.Errorf("%w: title must be 1-%d characters", ErrInvalidUpload, repository.MaxTitleLength)
+	case !s.policy.Allows(req.ContentType):
+		return UploadResult{}, ErrUnsupportedContentType
+	case req.SizeBytes < 1 || req.SizeBytes > s.policy.MaxBytes():
+		return UploadResult{}, fmt.Errorf("%w: size must be between 1 and %d bytes", ErrInvalidUploadSize, s.policy.MaxBytes())
+	}
 
 	var m repository.Media
 	for attempt := 1; ; attempt++ {
@@ -230,13 +238,18 @@ func (s *UploadService) CreateUpload(ctx context.Context, p *auth.Principal, req
 		if err != nil {
 			return UploadResult{}, err
 		}
-		m, err = s.writer.CreateMedia(ctx, repository.Media{
+		// The per-owner cap is checked atomically with the insert by the
+		// shared metadata store.
+		m, err = s.writer.CreatePendingUpload(ctx, repository.Media{
 			ID: id, OwnerID: p.Subject, Title: req.Title, Description: req.Description,
 			Status: repository.MediaStatusPendingUpload, CreatedAt: s.now(),
 			UploadContentType: req.ContentType, UploadSizeBytes: req.SizeBytes,
-		})
+		}, s.maxPending)
 		switch {
 		case err == nil:
+		case errors.Is(err, repository.ErrPendingUploadLimit):
+			s.logger.InfoContext(ctx, "pending upload limit reached", slog.String("subject", p.Subject), slog.Int("limit", s.maxPending))
+			return UploadResult{}, ErrTooManyPendingUploads
 		case errors.Is(err, repository.ErrConflict) && attempt < maxIDAttempts:
 			continue // generated ID already taken
 		case errors.Is(err, repository.ErrInvalidMedia):
@@ -249,14 +262,8 @@ func (s *UploadService) CreateUpload(ctx context.Context, p *auth.Principal, req
 
 	ticket, err := s.presign(ctx, m)
 	if err != nil {
-		// Do not leave a pending upload nobody can upload to.
-		if _, ferr := s.writer.TransitionMedia(ctx, repository.MediaTransition{
-			MediaID: m.ID, From: repository.MediaStatusPendingUpload, To: repository.MediaStatusFailed,
-			FailureReason: "upload URL could not be issued", At: s.now(),
-		}); ferr != nil {
-			s.logger.ErrorContext(ctx, "could not mark media failed after presign error", slog.String("media_id", m.ID), slog.String("error", ferr.Error()))
-		}
-		return UploadResult{}, err
+		s.markPresignFailed(ctx, p, m.ID)
+		return UploadResult{}, err // the presign error stays the primary error
 	}
 	s.logger.InfoContext(ctx, "upload created",
 		slog.String("subject", p.Subject), slog.String("media_id", m.ID),
@@ -367,13 +374,71 @@ func (s *UploadService) headError(ctx context.Context, p *auth.Principal, mediaI
 			slog.String("subject", p.Subject), slog.String("media_id", mediaID))
 		return ErrUploadIncomplete
 	case errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil:
-		s.logger.WarnContext(ctx, "object storage timed out while verifying an upload", slog.String("media_id", mediaID))
+		s.logger.WarnContext(ctx, "object storage timed out while verifying an upload",
+			slog.String("operation", "head"), slog.String("subject", p.Subject), slog.String("media_id", mediaID),
+			slog.String("error_category", errorCategory(err)))
 		return fmt.Errorf("%w: %w", ErrUploadUnavailable, context.DeadlineExceeded)
 	case ctx.Err() != nil:
 		return ctx.Err()
 	default:
-		s.logger.ErrorContext(ctx, "object storage failed while verifying an upload", slog.String("media_id", mediaID), slog.String("error", err.Error()))
+		// The error itself is not logged: SDK and transport errors can
+		// embed the request URL (bucket host and object key).
+		s.logger.ErrorContext(ctx, "object storage failed while verifying an upload",
+			slog.String("operation", "head"), slog.String("subject", p.Subject), slog.String("media_id", mediaID),
+			slog.String("error_category", errorCategory(err)))
 		return ErrUploadUnavailable
+	}
+}
+
+// compensationTimeout bounds the write that marks a just-created media item
+// failed after presigning failed.
+const compensationTimeout = 2 * time.Second
+
+// markPresignFailed moves a just-created media item to failed after its
+// upload URL could not be issued, so no pending upload is left that nobody
+// can upload to. It runs even if the request was cancelled (that may be
+// why presigning failed), bounded by compensationTimeout.
+func (s *UploadService) markPresignFailed(ctx context.Context, p *auth.Principal, mediaID string) {
+	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), compensationTimeout)
+	defer cancel()
+	_, err := s.writer.TransitionMedia(cctx, repository.MediaTransition{
+		MediaID: mediaID, From: repository.MediaStatusPendingUpload, To: repository.MediaStatusFailed,
+		FailureReason: "upload URL could not be issued", At: s.now(),
+	})
+	if err != nil {
+		s.logger.ErrorContext(ctx, "could not mark media failed after presign error",
+			slog.String("operation", "compensate"), slog.String("subject", p.Subject), slog.String("media_id", mediaID),
+			slog.String("error_category", errorCategory(err)))
+	}
+}
+
+// errorCategory classifies an error for logs without including its text,
+// which for storage and transport errors can contain request URLs, bucket
+// hosts and object keys.
+func errorCategory(err error) string {
+	switch {
+	case err == nil:
+		return "none"
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "timeout"
+	case errors.Is(err, objectstore.ErrNotFound):
+		return "not_found"
+	case errors.Is(err, objectstore.ErrAccessDenied):
+		return "access_denied"
+	case errors.Is(err, objectstore.ErrInvalidRequest), errors.Is(err, objectstore.ErrInvalidKey), errors.Is(err, objectstore.ErrInvalidPolicy):
+		return "invalid_request"
+	case errors.Is(err, repository.ErrStatusConflict):
+		return "status_conflict"
+	case errors.Is(err, repository.ErrInvalidTransition), errors.Is(err, repository.ErrInvalidMedia):
+		return "invalid_state"
+	case errors.Is(err, repository.ErrNotFound):
+		return "record_not_found"
+	case errors.Is(err, repository.ErrConflict):
+		return "conflict"
+	default:
+		return "storage_error"
 	}
 }
 
@@ -396,8 +461,10 @@ func (s *UploadService) presign(ctx context.Context, m repository.Media) (Upload
 	case ctx.Err() != nil:
 		return UploadTicket{}, ctx.Err()
 	default:
-		// The adapter's error never contains the URL.
-		s.logger.ErrorContext(ctx, "could not presign upload", slog.String("media_id", m.ID), slog.String("error", err.Error()))
+		// Not logged verbatim: credential and SDK errors are not guaranteed
+		// to be free of request details.
+		s.logger.ErrorContext(ctx, "could not presign upload",
+			slog.String("operation", "presign"), slog.String("media_id", m.ID), slog.String("error_category", errorCategory(err)))
 		return UploadTicket{}, ErrUploadUnavailable
 	}
 }

@@ -35,7 +35,7 @@ All configuration comes from environment variables, which are validated together
 
 ## Uploads (object storage)
 
-**Uploads are disabled by default** (`OBJECT_STORE_DRIVER=none`), and no `S3_*` setting is needed or read. These settings only prepare the private S3 upload workflow: no upload endpoint or S3 client uses them yet. They are separate from [Storage](#storage), which configures the metadata repository.
+**Uploads are disabled by default** (`OBJECT_STORE_DRIVER=none`), and no `S3_*` setting is needed or read. With `s3`, the upload endpoints in [API.md](API.md#uploads) are enabled. These settings are separate from [Storage](#storage), which configures the metadata repository; **outside `APP_ENV=local`, uploads require `APP_STORAGE_DRIVER=postgres`** (upload state and the pending-upload cap must be shared by all replicas and survive restarts).
 
 | Variable | Default | Rules |
 |---|---|---|
@@ -47,6 +47,7 @@ All configuration comes from environment variables, which are validated together
 | `S3_UPLOAD_MAX_BYTES` | `2147483648` (2 GiB) | 1048576 (1 MiB) to 5368709120 (5 GiB, the single-PUT limit of S3) |
 | `S3_UPLOAD_CONTENT_TYPES` | `video/mp4,video/quicktime,video/webm` | Comma-separated subset of that list (case-insensitive, no duplicates). It can narrow the allow-list, never extend it |
 | `S3_EXPECTED_BUCKET_OWNER` | — | **Required with `s3` outside `APP_ENV=local`.** 12-digit AWS account ID that owns `S3_BUCKET` (`099989192901` for dev). Sent on every S3 request and signed into presigned uploads, so S3 rejects them if the bucket belongs to another account. May be omitted locally (for example with an emulator) |
+| `S3_MAX_PENDING_UPLOADS` | `10` | 1–1000. Media items one owner may have awaiting an upload at the same time; enforced atomically by the metadata store |
 | `S3_ENDPOINT_URL` | empty (AWS) | **Local only**: endpoint of an S3-compatible emulator, e.g. `http://localhost:9000`. Rejected for every other `APP_ENV`. `http(s)://host[:port]` only, with no credentials, path, query or fragment |
 
 AWS credentials for S3 come from the standard SDK credential chain, like Secrets Manager (see [AWS](#aws)); they are never configuration values.

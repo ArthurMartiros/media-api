@@ -227,12 +227,42 @@ func (s *Store) CreateMedia(ctx context.Context, m repository.Media) (repository
 	if err := ctx.Err(); err != nil {
 		return repository.Media{}, err
 	}
+	return s.create(m, 0)
+}
+
+// CreatePendingUpload implements repository.MediaWriter. The count and the
+// insert happen under the store mutex. The cap is per process: the memory
+// store is not shared between replicas.
+func (s *Store) CreatePendingUpload(ctx context.Context, m repository.Media, limit int) (repository.Media, error) {
+	if err := ctx.Err(); err != nil {
+		return repository.Media{}, err
+	}
+	if limit < 1 {
+		return repository.Media{}, fmt.Errorf("%w: pending upload limit must be positive", repository.ErrInvalidMedia)
+	}
+	return s.create(m, limit)
+}
+
+// create inserts a new pending media item; limit > 0 enforces the
+// per-owner pending-upload cap atomically with the insert.
+func (s *Store) create(m repository.Media, limit int) (repository.Media, error) {
 	m, err := repository.NewPendingMedia(m)
 	if err != nil {
 		return repository.Media{}, err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if limit > 0 {
+		pending := 0
+		for _, other := range s.media {
+			if other.OwnerID == m.OwnerID && other.Status == repository.MediaStatusPendingUpload {
+				pending++
+			}
+		}
+		if pending >= limit {
+			return repository.Media{}, repository.ErrPendingUploadLimit
+		}
+	}
 	if _, ok := s.users[m.OwnerID]; !ok {
 		return repository.Media{}, fmt.Errorf("%w: owner does not exist", repository.ErrInvalidMedia)
 	}

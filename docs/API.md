@@ -46,16 +46,23 @@ Every response carries `X-Request-ID`. A client or proxy may send its own value 
 
 | HTTP | `code` | When |
 |---|---|---|
-| 400 | `invalid_request` | Invalid path parameter, query parameter or body |
+| 400 | `invalid_request` | Invalid path parameter, query parameter or body (including unknown, duplicate or wrongly-cased JSON fields and trailing data) |
+| 400 | `unsupported_content_type` | Upload `contentType` is not allowed by `S3_UPLOAD_CONTENT_TYPES` |
+| 400 | `invalid_upload_size` | Upload `sizeBytes` is not between 1 and `S3_UPLOAD_MAX_BYTES` |
 | 401 | `unauthorized` | Missing, malformed, expired or otherwise invalid token (`WWW-Authenticate: Bearer error="invalid_token"`) |
-| 404 | `not_found` | Unknown route, **or** media that doesn't exist **or** that the caller may not access (deliberately indistinguishable) |
+| 403 | `forbidden` | Media creation by a caller that is not a registered, enabled user |
+| 404 | `not_found` | Unknown route, **or** media that doesn't exist **or** that the caller may not access (deliberately indistinguishable). Upload management is owner-only: grantees get `404` too |
 | 405 | `method_not_allowed` | Wrong method (`Allow` header set) |
 | 409 | `conflict` | Caller may view the media but it is not ready for playback |
+| 409 | `invalid_state` | Media is not awaiting an upload (already completed, failed or disabled) |
+| 409 | `upload_incomplete` | No uploaded object can be verified yet; upload with the ticket and complete again |
+| 409 | `upload_mismatch` | The stored object's size or content type differs from the declaration, or it cannot be verified (for example no version ID outside local development) |
+| 409 | `pending_upload_limit` | The caller already has `S3_MAX_PENDING_UPLOADS` uploads awaiting completion |
 | 413 | `payload_too_large` | Body exceeds `APP_MAX_BODY_BYTES` |
 | 415 | `unsupported_media_type` | Non-empty body that is not `application/json` |
 | 429 | `rate_limited` | Rate limit exceeded (`Retry-After` header set) |
 | 500 | `internal_error` | Unexpected failure |
-| 503 | `service_unavailable` | Dependency timeout; `/readyz` not ready |
+| 503 | `service_unavailable` | Dependency timeout (including object storage not answering within 5 s); `/readyz` not ready |
 
 ### Common response headers
 
@@ -71,8 +78,90 @@ Credentialed CORS is allowed only for origins listed exactly in `APP_ALLOWED_ORI
 |---|---|---|
 | Per client IP, all `/v1/*` | 20 req/s, burst 40 | `RATE_LIMIT_IP_PER_SECOND`, `RATE_LIMIT_IP_BURST` |
 | Per authenticated subject, playback sessions | 30/min, burst 10 | `RATE_LIMIT_PLAYBACK_PER_MINUTE`, `RATE_LIMIT_PLAYBACK_BURST` |
+| Per owner, media awaiting upload (`POST /v1/media`) | 10 at a time | `S3_MAX_PENDING_UPLOADS` |
 
-Limits are per process; see [SECURITY.md](SECURITY.md#residual-risks).
+The request-rate limits are per process; see [SECURITY.md](SECURITY.md#residual-risks). The pending-upload cap is enforced atomically by PostgreSQL and therefore holds across replicas. **There is no per-subject request-rate limit on the upload endpoints yet**; only the per-IP limit applies to them.
+
+---
+
+## Uploads
+
+Uploads are **disabled by default** (`OBJECT_STORE_DRIVER=none`). When disabled, `POST /v1/media` returns `405` and the two other upload routes `404`. When enabled, every upload route requires a valid bearer token, and all three responses carry `Cache-Control: no-store`.
+
+Lifecycle: `POST /v1/media` creates the media in `pending_upload` and returns a presigned upload ticket. The client `PUT`s the file directly to object storage with that ticket, then calls `complete`, which verifies the stored object and moves the media to `uploaded`. Processing to `ready` is a later step; until then the media is listed and readable but not playable (`409 conflict` on playback).
+
+Clients never send storage keys, buckets or object metadata: the object key is derived on the server from the media ID, and any extra JSON field is rejected.
+
+### `POST /v1/media`
+
+Creates a media item owned by the caller and returns a presigned upload for its source file. The caller must be a registered, enabled user (`403` otherwise, checked before the body is validated).
+
+Request (`Content-Type: application/json`; exactly these fields, `description` optional):
+
+```json
+{ "title": "Holiday", "description": "Beach", "contentType": "video/mp4", "sizeBytes": 734003200 }
+```
+
+`contentType` must be one of `S3_UPLOAD_CONTENT_TYPES` (`video/mp4`, `video/quicktime`, `video/webm`), matched exactly. `sizeBytes` is the exact size of the file to upload, between 1 and `S3_UPLOAD_MAX_BYTES`. `title` is 1–500 characters.
+
+`201`:
+
+```json
+{
+  "data": {
+    "media": {
+      "id": "vid-3f9c0b6e0f2a4d1b9c8e7d6a5b4c3d2e",
+      "title": "Holiday",
+      "description": "Beach",
+      "durationSeconds": 0,
+      "status": "pending_upload",
+      "access": "owner",
+      "playbackAvailable": false,
+      "createdAt": "2026-11-25T10:00:00Z"
+    },
+    "upload": {
+      "uploadUrl": "https://<bucket>.s3.<region>.amazonaws.com/uploads/vid-3f9c…/source.mp4?X-Amz-Algorithm=…&X-Amz-Signature=…",
+      "method": "PUT",
+      "headers": { "Content-Type": "video/mp4" },
+      "contentLength": 734003200,
+      "expiresAt": "2026-11-25T10:15:00Z"
+    }
+  }
+}
+```
+
+Errors: `400` (`invalid_request`, `unsupported_content_type`, `invalid_upload_size`), `401`, `403`, `409 pending_upload_limit`, `413`, `415`, `503`.
+
+### Upload ticket
+
+`upload` has exactly five fields. Send the file with `method` to `uploadUrl`, with every entry of `headers` set exactly as given, and a body of exactly `contentLength` bytes (no chunked transfer encoding). The signature covers the object key, `Content-Type`, `Content-Length` and (outside local development) the expected bucket owner; any other value is rejected by object storage. The ticket is valid until `expiresAt` (`S3_UPLOAD_URL_TTL_SECONDS`, default 15 minutes; it can stop working earlier if the server's temporary AWS credentials expire). Renew it with `upload-url` while the media is `pending_upload`.
+
+**The `uploadUrl` is a bearer credential** for that one upload until it expires: anyone holding it can upload the declared object. Do not log, share or cache it. Like every S3 presigned URL it also reveals storage routing and signing details: the bucket name and region (host), the object key (path), the AWS access key ID (`X-Amz-Credential`), the AWS account ID (`x-amz-expected-bucket-owner`) and, with temporary credentials, a session token (`X-Amz-Security-Token`). It never contains the secret access key, and none of these are returned as separate fields.
+
+Browser example:
+
+```js
+const { data } = await (await fetch("/v1/media", { method: "POST", credentials: "include",
+  headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+  body: JSON.stringify({ title, contentType: file.type, sizeBytes: file.size }) })).json();
+await fetch(data.upload.uploadUrl, { method: data.upload.method, headers: data.upload.headers, body: file });
+```
+
+### `POST /v1/media/{mediaID}/upload-url`
+
+Issues a fresh ticket for media that is still `pending_upload`, for example after the previous one expired. Owner only. Body: empty or `{}`.
+
+`200`: `{"data": {"mediaId": "vid-…", "upload": { …ticket… }}}`
+
+Errors: `400`, `401`, `404` (missing or not owned), `409 invalid_state`, `503`.
+
+### `POST /v1/media/{mediaID}/complete`
+
+Verifies the uploaded object and moves the media to `uploaded`. Owner only. Body: empty or `{}` (any field, such as a key, ETag or version, is rejected). The server checks the stored object once, within 5 seconds: its size and content type must equal the declaration, and outside local development the object must be versioned. The verified version is recorded; later uploads through a still-valid ticket do not replace it.
+
+`200`: the media object (same fields as `GET /v1/media/{mediaID}`) with `"status": "uploaded"`.
+
+Errors: `400`, `401`, `404`, `409 upload_incomplete` (nothing to verify yet: upload, then retry), `409 upload_mismatch` (upload the declared file again, then retry), `409 invalid_state` (already completed), `503` (retry later).
 
 ---
 

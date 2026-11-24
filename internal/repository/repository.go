@@ -28,6 +28,9 @@ var (
 	// status the caller expected (MediaTransition.From): another writer got
 	// there first, or the caller acted on stale data. Nothing is changed.
 	ErrStatusConflict = errors.New("media status changed concurrently")
+	// ErrPendingUploadLimit is returned by CreatePendingUpload when the owner
+	// already has the maximum number of media items awaiting an upload.
+	ErrPendingUploadLimit = errors.New("pending upload limit reached")
 )
 
 // User is an application user, keyed by the identity provider's subject.
@@ -163,6 +166,12 @@ type MediaWriter interface {
 	// returns the stored record, ErrConflict if the ID is taken, or
 	// ErrInvalidMedia.
 	CreateMedia(ctx context.Context, m Media) (Media, error)
+	// CreatePendingUpload is CreateMedia with an atomic per-owner cap: it
+	// creates m only if its owner has fewer than limit media items in the
+	// pending_upload state, and returns ErrPendingUploadLimit otherwise.
+	// The check and the insert are one atomic step, also across processes
+	// sharing the same database, so concurrent requests cannot exceed limit.
+	CreatePendingUpload(ctx context.Context, m Media, limit int) (Media, error)
 	// TransitionMedia atomically moves a media item from t.From to t.To and
 	// returns the updated record. It fails with ErrNotFound,
 	// ErrStatusConflict (the stored status is not t.From),

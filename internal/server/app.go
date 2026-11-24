@@ -21,6 +21,8 @@ import (
 	"media-api/internal/handlers"
 	"media-api/internal/media"
 	"media-api/internal/middleware"
+	"media-api/internal/objectstore"
+	"media-api/internal/objectstore/s3"
 	"media-api/internal/repository"
 	"media-api/internal/repository/memory"
 	"media-api/internal/repository/postgres"
@@ -35,7 +37,12 @@ type Overrides struct {
 	// Store replaces the configured repository. The caller keeps ownership:
 	// App.Close does not close an injected store.
 	Store repository.Store
-	Now   func() time.Time
+	// ObjectStore replaces the S3 store when uploads are enabled (tests
+	// only, e.g. objectstoretest.Fake). Production passes nil, so the store
+	// is always built by s3.New from validated configuration; the upload
+	// service still checks that its policy matches the configuration.
+	ObjectStore objectstore.Store
+	Now         func() time.Time
 }
 
 // App is the assembled application: the HTTP handler plus the resources it
@@ -145,9 +152,15 @@ func Build(ctx context.Context, cfg *config.Config, logger *slog.Logger, ov Over
 	authz := authorization.NewService(store, store, now)
 	svc := media.NewService(media.Deps{Media: store, Access: store, Authz: authz, Issuer: issuer, Logger: logger, Now: now})
 
+	uploads, err := newUploadService(ctx, cfg, logger, ov, store, authz, now)
+	if err != nil {
+		return nil, err
+	}
+
 	h := &handlers.Handlers{
-		Media: svc,
-		Users: store,
+		Media:   svc,
+		Uploads: uploads,
+		Users:   store,
 		Cookies: cloudfront.CookieOptions{
 			Domain:       cfg.CloudFront.CookieDomain,
 			PathTemplate: cfg.CloudFront.CookiePath,
@@ -179,6 +192,36 @@ func Build(ctx context.Context, cfg *config.Config, logger *slog.Logger, ov Over
 		PlaybackBurst:     cfg.RateLimit.PlaybackBurst,
 	})
 	return app, nil
+}
+
+// newUploadService builds the upload service when uploads are enabled and
+// returns a nil interface otherwise (the upload routes are then not
+// registered). It fails fast if the repository cannot write media.
+func newUploadService(ctx context.Context, cfg *config.Config, logger *slog.Logger, ov Overrides,
+	store repository.Store, authz *authorization.Service, now func() time.Time) (handlers.UploadService, error) {
+	if !cfg.ObjectStore.Enabled() {
+		return nil, nil
+	}
+	writer, ok := store.(repository.MediaWriter)
+	if !ok {
+		return nil, errors.New("uploads are enabled but the configured storage cannot write media")
+	}
+	objects := ov.ObjectStore
+	if objects == nil {
+		s3store, err := s3.New(ctx, cfg)
+		if err != nil {
+			return nil, fmt.Errorf("object storage: %w", err)
+		}
+		objects = s3store
+	}
+	svc, err := media.NewUploadService(cfg, media.UploadDeps{
+		Media: store, Writer: writer, Authz: authz, Store: objects, Logger: logger, Now: now,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("upload service: %w", err)
+	}
+	logger.Info("uploads enabled", slog.Int("max_pending_uploads", cfg.ObjectStore.S3.MaxPendingUploads))
+	return svc, nil
 }
 
 // newStore constructs the repository selected by APP_STORAGE_DRIVER. Config

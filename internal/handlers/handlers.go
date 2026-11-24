@@ -4,14 +4,13 @@
 package handlers
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
 	"mime"
 	"net/http"
+	"regexp"
 	"strconv"
 	"time"
 
@@ -38,7 +37,10 @@ type ReadinessCheck struct {
 
 // Handlers holds HTTP handler dependencies.
 type Handlers struct {
-	Media   MediaService
+	Media MediaService
+	// Uploads is nil when uploads are disabled (OBJECT_STORE_DRIVER=none);
+	// the upload routes are then not registered.
+	Uploads UploadService
 	Users   repository.UserRepository
 	Cookies cloudfront.CookieOptions
 	Checks  []ReadinessCheck
@@ -257,15 +259,7 @@ func decodeEmptyBody(r *http.Request) error {
 		return errUnsupportedContentType
 	}
 	var body struct{}
-	dec := json.NewDecoder(bytes.NewReader(data))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&body); err != nil {
-		return errInvalidBody
-	}
-	if dec.More() {
-		return errInvalidBody
-	}
-	return nil
+	return decodeStrict(data, &body)
 }
 
 func (h *Handlers) bodyError(w http.ResponseWriter, r *http.Request, err error) {
@@ -280,8 +274,12 @@ func (h *Handlers) bodyError(w http.ResponseWriter, r *http.Request, err error) 
 	}
 }
 
-// serviceError maps use-case errors to HTTP responses.
+// serviceError maps use-case errors to HTTP responses. Client messages are
+// static; error details are only logged for unexpected errors.
 func (h *Handlers) serviceError(w http.ResponseWriter, r *http.Request, err error) {
+	if uploadError(w, r, err) {
+		return
+	}
 	switch {
 	case errors.Is(err, media.ErrUnauthenticated):
 		middleware.WriteError(w, r, http.StatusUnauthorized, response.CodeUnauthorized, "authentication required")
@@ -303,9 +301,15 @@ func (h *Handlers) serviceError(w http.ResponseWriter, r *http.Request, err erro
 	}
 }
 
+// urlPattern matches absolute URLs inside error text.
+var urlPattern = regexp.MustCompile(`(?i)\bhttps?://\S+`)
+
 func (h *Handlers) internalError(w http.ResponseWriter, r *http.Request, err error) {
+	// Error text is logged for diagnosis, but any URL in it is redacted: a
+	// wrapped storage or transport error could carry a presigned or
+	// storage URL.
 	h.Logger.ErrorContext(r.Context(), "internal error",
 		slog.String("request_id", middleware.RequestIDFrom(r.Context())),
-		slog.String("error", err.Error()))
+		slog.String("error", urlPattern.ReplaceAllString(err.Error(), "[REDACTED-URL]")))
 	middleware.WriteError(w, r, http.StatusInternalServerError, response.CodeInternal, "internal server error")
 }

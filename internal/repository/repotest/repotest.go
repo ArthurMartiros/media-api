@@ -361,6 +361,12 @@ func RunWriterContract(t *testing.T, newStore Factory) {
 	t.Run("concurrent transitions apply once", func(t *testing.T) {
 		testConcurrentTransitions(t, newStore(t, memory.SampleDataset()))
 	})
+	t.Run("pending upload limit", func(t *testing.T) {
+		testPendingUploadLimit(t, newStore(t, memory.SampleDataset()))
+	})
+	t.Run("pending upload limit under concurrency", func(t *testing.T) {
+		testPendingUploadLimitConcurrent(t, newStore(t, memory.SampleDataset()))
+	})
 	t.Run("cancelled context", func(t *testing.T) {
 		s := newStore(t, memory.SampleDataset())
 		ctx, cancel := context.WithCancel(context.Background())
@@ -497,5 +503,84 @@ func testConcurrentTransitions(t *testing.T, s WriteStore) {
 	m, err := s.GetMedia(ctx, "vid-race")
 	if err != nil || m.SourceObjectKey != winners[0] || m.Status != repository.MediaStatusUploaded {
 		t.Fatalf("stored %+v %v, winner %s", m, err, winners[0])
+	}
+}
+
+func testPendingUploadLimit(t *testing.T, s WriteStore) {
+	ctx := context.Background()
+	create := func(id, owner string) error {
+		_, err := s.CreatePendingUpload(ctx, pending(id, owner, "t", Base), 2)
+		return err
+	}
+	for _, id := range []string{"vid-lim-1", "vid-lim-2"} {
+		if err := create(id, "user-alice"); err != nil {
+			t.Fatalf("%s: %v", id, err)
+		}
+	}
+	if err := create("vid-lim-3", "user-alice"); !errors.Is(err, repository.ErrPendingUploadLimit) {
+		t.Fatalf("third pending upload: %v", err)
+	}
+	if _, err := s.GetMedia(ctx, "vid-lim-3"); !errors.Is(err, repository.ErrNotFound) {
+		t.Fatalf("refused media was stored: %v", err)
+	}
+	// The cap is per owner.
+	if err := create("vid-lim-bob", "user-bob"); err != nil {
+		t.Fatalf("other owner: %v", err)
+	}
+	// Only pending uploads count: completing one frees a slot.
+	tr := repository.MediaTransition{MediaID: "vid-lim-1", From: repository.MediaStatusPendingUpload, To: repository.MediaStatusUploaded, At: Base}
+	withSource(&tr, "uploads/vid-lim-1/source.mp4", "v1")
+	if _, err := s.TransitionMedia(ctx, tr); err != nil {
+		t.Fatal(err)
+	}
+	if err := create("vid-lim-3", "user-alice"); err != nil {
+		t.Fatalf("after completing one: %v", err)
+	}
+	// Seeded (non-pending) media never counts; invalid limits are refused.
+	for _, limit := range []int{0, -1} {
+		if _, err := s.CreatePendingUpload(ctx, pending("vid-lim-x", "user-carol", "t", Base), limit); !errors.Is(err, repository.ErrInvalidMedia) {
+			t.Errorf("limit %d: %v", limit, err)
+		}
+	}
+	// Validation is the same as CreateMedia.
+	bad := pending("vid-lim-y", "user-carol", "t", Base)
+	bad.UploadContentType = ""
+	if _, err := s.CreatePendingUpload(ctx, bad, 5); !errors.Is(err, repository.ErrInvalidMedia) {
+		t.Errorf("undeclared: %v", err)
+	}
+	if _, err := s.CreatePendingUpload(ctx, pending("vid-alice-001", "user-carol", "t", Base), 5); !errors.Is(err, repository.ErrConflict) {
+		t.Errorf("duplicate ID: %v", err)
+	}
+}
+
+func testPendingUploadLimitConcurrent(t *testing.T, s WriteStore) {
+	const limit, n = 3, 12
+	var (
+		wg      sync.WaitGroup
+		mu      sync.Mutex
+		ok      int
+		limited int
+		other   []error
+	)
+	for i := range n {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := s.CreatePendingUpload(context.Background(), pending(fmt.Sprintf("vid-conc-%02d", i), "user-carol", "t", Base), limit)
+			mu.Lock()
+			defer mu.Unlock()
+			switch {
+			case err == nil:
+				ok++
+			case errors.Is(err, repository.ErrPendingUploadLimit):
+				limited++
+			default:
+				other = append(other, err)
+			}
+		}()
+	}
+	wg.Wait()
+	if ok != limit || limited != n-limit || len(other) > 0 {
+		t.Fatalf("created %d, limited %d, errors %v; want exactly %d created", ok, limited, other, limit)
 	}
 }

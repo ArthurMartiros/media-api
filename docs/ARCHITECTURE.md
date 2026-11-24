@@ -14,7 +14,7 @@ flowchart LR
     CF -- "OAC" --> S3[(S3 media-ops-platform-dev-099989192901<br/>private)]
 ```
 
-For playback the application holds **no AWS permissions for S3**; its only privileged inputs are the CloudFront signing private key and public key ID. Uploads (disabled by default, not wired yet) will need object-level `s3:PutObject`/`s3:GetObject` on the upload prefix only; see [AWS_INTEGRATION.md](AWS_INTEGRATION.md#6-upload-permissions-object_store_drivers3).
+For playback the application holds **no AWS permissions for S3**; its only privileged inputs are the CloudFront signing private key and public key ID. Uploads (disabled by default) need object-level `s3:PutObject`/`s3:GetObject` on the upload prefix only; see [AWS_INTEGRATION.md](AWS_INTEGRATION.md#6-upload-permissions-object_store_drivers3).
 
 ## Components
 
@@ -132,7 +132,7 @@ sequenceDiagram
     - `repository.ValidateMedia` and the CHECK constraints in migration `0002` encode the same invariants: the manifest is required when ready, the source key when uploaded, a reason exactly when failed, and a publication time only on ready or disabled media.
     - A shared contract script (`internal/repository/repotest`) runs against both adapters and is compared step by step.
     - Uploads are recorded in two parts: what the client **declared** when the upload was created (`upload_content_type`, `upload_size_bytes`, required for `pending_upload`), and what object storage **reported** when it was verified (`source_version_id`, `source_etag`, `source_size_bytes`, `source_content_type`, persisted atomically with `pending_upload → uploaded` and required to match the declaration). A version ID is required unless the caller explicitly opts out for unversioned local emulators. Media that predates uploads keeps these fields empty.
-    - Not yet wired into the API: no handler or service writes media yet.
+    - Exposed through `media.UploadService` and the upload endpoints (`POST /v1/media`, `/upload-url`, `/complete`; see [API.md](API.md#uploads)), which are registered only when `OBJECT_STORE_DRIVER=s3`. The service authorizes owner-only management before deriving any key, verifies the object with one bounded `HeadObject` and records it in one transition.
 
 ## Concurrency and lifecycle
 

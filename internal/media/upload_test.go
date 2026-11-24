@@ -43,6 +43,10 @@ func uploadConfig(t *testing.T, env string, over map[string]string) *config.Conf
 		m["JWT_JWKS_FILE"], m["CLOUDFRONT_COOKIE_SECURE"] = "jwks.json", "false"
 	} else {
 		m["JWT_JWKS_URL"] = "https://idp.example.com/.well-known/jwks.json"
+		// Uploads outside local require PostgreSQL metadata storage. The
+		// configuration is only parsed here; tests inject the memory store.
+		m["APP_STORAGE_DRIVER"] = "postgres"
+		m["DATABASE_URL"] = "postgres://media:x@db.example.internal:5432/media?sslmode=verify-full"
 	}
 	for k, v := range over {
 		m[k] = v
@@ -167,7 +171,8 @@ func (s *syncWriter) Write(p []byte) (int, error) {
 func (f *uploadFixture) assertLogsSafe(t *testing.T) {
 	t.Helper()
 	logs := f.logs.String()
-	for _, leak := range []string{objectstoretest.FakeHost, "grant=", "X-Amz-Signature"} {
+	for _, leak := range []string{objectstoretest.FakeHost, "grant=", "X-Amz-Signature", "X-Amz-Credential",
+		"X-Amz-Security-Token", "amazonaws.com", "media-bucket", "uploads/"} {
 		if strings.Contains(logs, leak) {
 			t.Errorf("logs contain %q:\n%s", leak, logs)
 		}
@@ -295,6 +300,22 @@ func TestCreateUploadValidation(t *testing.T) {
 	}
 	if _, err := f.svc.CreateUpload(ctx, nil, declared("video/mp4", 10)); !errors.Is(err, media.ErrUnauthenticated) {
 		t.Errorf("no principal: %v", err)
+	}
+	// Authorization runs first: unregistered or disabled callers are
+	// refused even with malformed requests, and learn nothing about the
+	// upload policy.
+	for _, sub := range []string{"user-unknown", "user-dave"} {
+		for name, req := range map[string]media.CreateUploadRequest{
+			"unsupported type": declared("text/html", 10),
+			"zero size":        declared("video/mp4", 0),
+			"oversized":        declared("video/mp4", maxUpload+1),
+			"empty title":      {ContentType: "video/mp4", SizeBytes: 10},
+			"everything wrong": {},
+		} {
+			if _, err := f.svc.CreateUpload(ctx, principal(sub), req); !errors.Is(err, media.ErrForbidden) {
+				t.Errorf("%s / %s: err = %v, want ErrForbidden", sub, name, err)
+			}
+		}
 	}
 	if _, err := f.svc.CreateUpload(ctx, principal("user-alice"), declared("video/webm", maxUpload)); err != nil {
 		t.Errorf("maximum size rejected: %v", err)
@@ -659,6 +680,7 @@ func TestCompleteUploadTimeout(t *testing.T) {
 type racingWriter struct {
 	*memory.Store
 	version string // version the competing request records
+	etag    string // ETag the competing request records (empty: same as ours)
 	once    sync.Once
 }
 
@@ -667,6 +689,9 @@ func (r *racingWriter) TransitionMedia(ctx context.Context, tr repository.MediaT
 		r.once.Do(func() {
 			competing := tr
 			competing.SourceVersionID = r.version
+			if r.etag != "" {
+				competing.SourceETag = r.etag
+			}
 			if _, err := r.Store.TransitionMedia(ctx, competing); err != nil {
 				panic(err)
 			}
@@ -695,6 +720,23 @@ func TestCompleteUploadConcurrentRepeat(t *testing.T) {
 	}
 	if m := other.get(t, res.Item.Media.ID); m.SourceVersionID != "v9" {
 		t.Fatalf("the first recorded version was replaced: %+v", m)
+	}
+
+	// Same key and version, but a different ETag: not the object this
+	// request verified, so it must not report success.
+	etag := newUploadFixture(t, fixtureOpts{writer: func(s *memory.Store) repository.MediaWriter {
+		return &racingWriter{Store: s, version: "v1", etag: `"competing-etag"`}
+	}})
+	res = etag.created(t)
+	info := upload(t, etag, res.Upload, "video/mp4", 4096)
+	if info.ETag == `"competing-etag"` {
+		t.Fatal("fixture: ETags must differ")
+	}
+	if _, err := etag.svc.CompleteUpload(context.Background(), principal("user-alice"), res.Item.Media.ID); !errors.Is(err, media.ErrNotPendingUpload) {
+		t.Fatalf("same version, different ETag: %v", err)
+	}
+	if m := etag.get(t, res.Item.Media.ID); m.SourceETag != `"competing-etag"` || m.SourceVersionID != "v1" {
+		t.Fatalf("the first recorded completion was replaced: %+v", m)
 	}
 }
 
@@ -821,5 +863,169 @@ func TestNewMediaID(t *testing.T) {
 			t.Fatalf("id %q %v", id, err)
 		}
 		seen[id] = true
+	}
+}
+
+// compensationWriter records the context the compensating transition to
+// failed runs with, and can make that transition fail.
+type compensationWriter struct {
+	*memory.Store
+	mu       sync.Mutex
+	ctxErr   error
+	deadline time.Duration
+	called   bool
+	fail     error
+}
+
+func (c *compensationWriter) TransitionMedia(ctx context.Context, tr repository.MediaTransition) (repository.Media, error) {
+	if tr.To == repository.MediaStatusFailed {
+		c.mu.Lock()
+		c.called, c.ctxErr = true, ctx.Err()
+		if dl, ok := ctx.Deadline(); ok {
+			c.deadline = time.Until(dl)
+		}
+		fail := c.fail
+		c.mu.Unlock()
+		if fail != nil {
+			return repository.Media{}, fail
+		}
+	}
+	return c.Store.TransitionMedia(ctx, tr)
+}
+
+func TestCreateUploadCompensatesAfterRequestCancellation(t *testing.T) {
+	var cw *compensationWriter
+	f := newUploadFixture(t, fixtureOpts{writer: func(s *memory.Store) repository.MediaWriter {
+		cw = &compensationWriter{Store: s}
+		return cw
+	}})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	// The client goes away while the URL is being presigned.
+	f.store.presign = func(pctx context.Context, _ objectstore.PutRequest) (objectstore.PresignedPut, error) {
+		cancel()
+		return objectstore.PresignedPut{}, pctx.Err()
+	}
+	_, err := f.svc.CreateUpload(ctx, principal("user-alice"), declared("video/mp4", 10))
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("primary error = %v, want the presign (cancellation) error", err)
+	}
+	cw.mu.Lock()
+	defer cw.mu.Unlock()
+	if !cw.called || cw.ctxErr != nil {
+		t.Fatalf("compensation called=%v with context error %v; it must not inherit the cancellation", cw.called, cw.ctxErr)
+	}
+	if cw.deadline <= 0 || cw.deadline > 2*time.Second {
+		t.Fatalf("compensation deadline = %v, want at most 2s", cw.deadline)
+	}
+	if m := f.get(t, "vid-up-001"); m.Status != repository.MediaStatusFailed || m.FailureReason != "upload URL could not be issued" {
+		t.Fatalf("media after cancelled presign = %+v", m)
+	}
+}
+
+func TestCreateUploadCompensationFailureKeepsPresignError(t *testing.T) {
+	var cw *compensationWriter
+	f := newUploadFixture(t, fixtureOpts{writer: func(s *memory.Store) repository.MediaWriter {
+		cw = &compensationWriter{Store: s, fail: errors.New(`postgres: transition media: write uploads/vid-up-001/source.mp4 to db.internal`)}
+		return cw
+	}})
+	f.store.presign = func(context.Context, objectstore.PutRequest) (objectstore.PresignedPut, error) {
+		return objectstore.PresignedPut{}, errors.New("failed to refresh cached credentials")
+	}
+	if _, err := f.svc.CreateUpload(context.Background(), principal("user-alice"), declared("video/mp4", 10)); !errors.Is(err, media.ErrUploadUnavailable) {
+		t.Fatalf("primary error = %v, want ErrUploadUnavailable", err)
+	}
+	logs := f.logs.String()
+	if !strings.Contains(logs, `"msg":"could not mark media failed after presign error"`) || !strings.Contains(logs, `"error_category":"storage_error"`) ||
+		strings.Contains(logs, "db.internal") || strings.Contains(logs, "refresh cached credentials") {
+		t.Fatalf("compensation failure log:\n%s", logs)
+	}
+}
+
+// TestStorageErrorsDoNotLeakIntoLogs feeds realistic SDK/transport errors
+// that embed the request URL, bucket host, object key and signature, and
+// requires the logs to carry only a safe category.
+func TestStorageErrorsDoNotLeakIntoLogs(t *testing.T) {
+	const transportErr = `operation error S3: HeadObject, https response error: Head "https://media-bucket.s3.eu-central-1.amazonaws.com/uploads/vid-up-001/source.mp4?x-id=HeadObject": dial tcp: lookup media-bucket.s3.eu-central-1.amazonaws.com: no such host`
+	const presignErr = `presign "https://media-bucket.s3.eu-central-1.amazonaws.com/uploads/vid-up-001/source.mp4?X-Amz-Credential=ASIAEXAMPLE&X-Amz-Security-Token=tok&X-Amz-Signature=abc": failed`
+
+	// Head failure (assertLogsSafe runs at cleanup with the wider markers).
+	f := newUploadFixture(t, fixtureOpts{})
+	res := f.created(t)
+	f.store.head = func(context.Context, string) (objectstore.ObjectInfo, error) {
+		return objectstore.ObjectInfo{}, errors.New(transportErr)
+	}
+	_, err := f.svc.CompleteUpload(context.Background(), principal("user-alice"), res.Item.Media.ID)
+	if !errors.Is(err, media.ErrUploadUnavailable) || strings.Contains(err.Error(), "amazonaws") {
+		t.Fatalf("head failure: %v", err)
+	}
+	for _, want := range []string{`"operation":"head"`, `"media_id":"vid-up-001"`, `"subject":"user-alice"`, `"error_category":"storage_error"`} {
+		if !strings.Contains(f.logs.String(), want) {
+			t.Errorf("head failure log lacks %s:\n%s", want, f.logs.String())
+		}
+	}
+
+	// Presign failure, at creation and on URL renewal.
+	g := newUploadFixture(t, fixtureOpts{})
+	res = g.created(t)
+	g.store.presign = func(context.Context, objectstore.PutRequest) (objectstore.PresignedPut, error) {
+		return objectstore.PresignedPut{}, errors.New(presignErr)
+	}
+	if _, err := g.svc.IssueUploadURL(context.Background(), principal("user-alice"), res.Item.Media.ID); !errors.Is(err, media.ErrUploadUnavailable) {
+		t.Fatalf("renewal: %v", err)
+	}
+	if _, err := g.svc.CreateUpload(context.Background(), principal("user-alice"), declared("video/mp4", 10)); !errors.Is(err, media.ErrUploadUnavailable) || strings.Contains(err.Error(), "Signature") {
+		t.Fatalf("creation: %v", err)
+	}
+	if !strings.Contains(g.logs.String(), `"operation":"presign"`) || !strings.Contains(g.logs.String(), `"error_category":"storage_error"`) {
+		t.Errorf("presign failure log:\n%s", g.logs.String())
+	}
+
+	// Timeouts and access denials are categorized, never quoted.
+	h := newUploadFixture(t, fixtureOpts{headTimeout: 10 * time.Millisecond})
+	res = h.created(t)
+	h.store.head = func(ctx context.Context, _ string) (objectstore.ObjectInfo, error) {
+		<-ctx.Done()
+		return objectstore.ObjectInfo{}, fmt.Errorf("%s: %w", transportErr, ctx.Err())
+	}
+	if _, err := h.svc.CompleteUpload(context.Background(), principal("user-alice"), res.Item.Media.ID); !errors.Is(err, media.ErrUploadUnavailable) {
+		t.Fatalf("timeout: %v", err)
+	}
+	if !strings.Contains(h.logs.String(), `"error_category":"timeout"`) {
+		t.Errorf("timeout log:\n%s", h.logs.String())
+	}
+}
+
+func TestCreateUploadPendingLimit(t *testing.T) {
+	f := newUploadFixture(t, fixtureOpts{})
+	ctx := context.Background()
+	limit := f.cfg.ObjectStore.S3.MaxPendingUploads
+	var first media.UploadResult
+	for i := range limit {
+		res, err := f.svc.CreateUpload(ctx, principal("user-alice"), declared("video/mp4", 10))
+		if err != nil {
+			t.Fatalf("upload %d of %d: %v", i+1, limit, err)
+		}
+		if i == 0 {
+			first = res
+		}
+	}
+	presigns, _ := f.store.Counts()
+	if _, err := f.svc.CreateUpload(ctx, principal("user-alice"), declared("video/mp4", 10)); !errors.Is(err, media.ErrTooManyPendingUploads) {
+		t.Fatalf("over the limit: %v", err)
+	}
+	if p, _ := f.store.Counts(); p != presigns {
+		t.Fatal("a refused creation was presigned")
+	}
+	// Other owners are unaffected; completing an upload frees a slot.
+	if _, err := f.svc.CreateUpload(ctx, principal("user-bob"), declared("video/mp4", 10)); err != nil {
+		t.Fatalf("other owner: %v", err)
+	}
+	upload(t, f, first.Upload, "video/mp4", 10)
+	if _, err := f.svc.CompleteUpload(ctx, principal("user-alice"), first.Item.Media.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.svc.CreateUpload(ctx, principal("user-alice"), declared("video/mp4", 10)); err != nil {
+		t.Fatalf("after completing one: %v", err)
 	}
 }

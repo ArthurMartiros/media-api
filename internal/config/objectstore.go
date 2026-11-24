@@ -42,6 +42,7 @@ func UploadContentTypes() []string { return slices.Clone(uploadContentTypes) }
 var s3Vars = []string{
 	"S3_BUCKET", "S3_REGION", "S3_UPLOAD_PREFIX", "S3_UPLOAD_URL_TTL_SECONDS",
 	"S3_UPLOAD_MAX_BYTES", "S3_UPLOAD_CONTENT_TYPES", "S3_ENDPOINT_URL", "S3_EXPECTED_BUCKET_OWNER",
+	"S3_MAX_PENDING_UPLOADS",
 }
 
 // ObjectStoreConfig selects and configures object storage for media
@@ -79,7 +80,17 @@ type S3Config struct {
 	// bucket owned by any other account, so a mistyped or re-registered
 	// bucket name cannot receive uploads. Required outside APP_ENV=local.
 	ExpectedBucketOwner string
+	// MaxPendingUploads caps how many media items one owner may have
+	// awaiting an upload at the same time. It is enforced atomically by the
+	// metadata repository, which is shared by all replicas (PostgreSQL).
+	MaxPendingUploads int
 }
+
+// Pending-upload cap bounds.
+const (
+	DefaultMaxPendingUploads = 10
+	MaxMaxPendingUploads     = 1000
+)
 
 func parseObjectStore(p *parser, awsRegion string) ObjectStoreConfig {
 	s3 := S3Config{
@@ -91,6 +102,7 @@ func parseObjectStore(p *parser, awsRegion string) ObjectStoreConfig {
 		AllowedContentTypes: p.list("S3_UPLOAD_CONTENT_TYPES"),
 		EndpointURL:         p.str("S3_ENDPOINT_URL", ""),
 		ExpectedBucketOwner: p.str("S3_EXPECTED_BUCKET_OWNER", ""),
+		MaxPendingUploads:   p.integer("S3_MAX_PENDING_UPLOADS", DefaultMaxPendingUploads),
 	}
 	for i, ct := range s3.AllowedContentTypes {
 		s3.AllowedContentTypes[i] = strings.ToLower(ct)
@@ -114,7 +126,7 @@ func parseObjectStore(p *parser, awsRegion string) ObjectStoreConfig {
 // validateObjectStore checks driver selection and, for S3, every setting.
 // mediaPrefix is CLOUDFRONT_MEDIA_PATH_PREFIX and awsRegion is AWS_REGION,
 // which Validate checks itself.
-func validateObjectStore(c ObjectStoreConfig, env Environment, mediaPrefix, awsRegion string, add func(string, ...any), errs *[]error) {
+func validateObjectStore(c ObjectStoreConfig, env Environment, storageDriver, mediaPrefix, awsRegion string, add func(string, ...any), errs *[]error) {
 	switch c.Driver {
 	case ObjectStoreNone:
 		return
@@ -170,6 +182,15 @@ func validateObjectStore(c ObjectStoreConfig, env Environment, mediaPrefix, awsR
 			add("S3_UPLOAD_CONTENT_TYPES: %q is listed more than once", ct)
 		}
 		seen[ct] = true
+	}
+
+	if s.MaxPendingUploads < 1 || s.MaxPendingUploads > MaxMaxPendingUploads {
+		add("S3_MAX_PENDING_UPLOADS must be between 1 and %d", MaxMaxPendingUploads)
+	}
+	// Upload state (and the pending-upload cap) must be shared by every
+	// replica and survive restarts; the memory driver offers neither.
+	if env != EnvLocal && storageDriver != StoragePostgres {
+		add("OBJECT_STORE_DRIVER=s3 requires APP_STORAGE_DRIVER=postgres when APP_ENV is %s", env)
 	}
 
 	switch {

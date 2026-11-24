@@ -19,6 +19,8 @@ func prodS3(over map[string]string) map[string]string {
 		"AWS_REGION":          "eu-central-1",
 		// Matches the media bucket's account; required outside local.
 		"S3_EXPECTED_BUCKET_OWNER": "099989192901",
+		// Uploads outside local need shared, durable metadata storage.
+		"APP_STORAGE_DRIVER": "postgres", "APP_DATA_FILE": "", "DATABASE_URL": prodDBURL,
 	}
 	for k, v := range over {
 		env[k] = v
@@ -255,6 +257,14 @@ func TestObjectStoreRejectsInvalidConfiguration(t *testing.T) {
 		{"endpoint with secret in query", "S3_ENDPOINT_URL: must not contain a query or fragment", localEnv, prodS3(map[string]string{"S3_ENDPOINT_URL": "http://localhost:9000/?token=" + endpointSecret})},
 		{"endpoint with delimiter in host", "S3_ENDPOINT_URL: must not contain a query or fragment", localEnv, prodS3(map[string]string{"S3_ENDPOINT_URL": "http://local?host:9000"})},
 		{"endpoint bad port", "S3_ENDPOINT_URL: has an invalid port", localEnv, prodS3(map[string]string{"S3_ENDPOINT_URL": "http://localhost:99999"})},
+		{"memory driver with uploads in production", "OBJECT_STORE_DRIVER=s3 requires APP_STORAGE_DRIVER=postgres when APP_ENV is production", prodEnv,
+			prodS3(map[string]string{"APP_STORAGE_DRIVER": "memory", "APP_DATA_FILE": "/etc/media-api/data.json", "DATABASE_URL": ""})},
+		{"memory driver with uploads in dev", "OBJECT_STORE_DRIVER=s3 requires APP_STORAGE_DRIVER=postgres when APP_ENV is dev", prodEnv,
+			prodS3(map[string]string{"APP_ENV": "dev", "APP_STORAGE_DRIVER": "", "DATABASE_URL": ""})},
+		{"pending cap zero", "S3_MAX_PENDING_UPLOADS must be between 1 and 1000", prodEnv, prodS3(map[string]string{"S3_MAX_PENDING_UPLOADS": "0"})},
+		{"pending cap too large", "S3_MAX_PENDING_UPLOADS must be between 1 and 1000", prodEnv, prodS3(map[string]string{"S3_MAX_PENDING_UPLOADS": "1001"})},
+		{"pending cap not a number", "S3_MAX_PENDING_UPLOADS must be an integer", prodEnv, prodS3(map[string]string{"S3_MAX_PENDING_UPLOADS": "ten"})},
+		{"pending cap without driver", "S3_MAX_PENDING_UPLOADS is set but OBJECT_STORE_DRIVER is none", prodEnv, map[string]string{"S3_MAX_PENDING_UPLOADS": "5"}},
 		{"owner without driver", "S3_EXPECTED_BUCKET_OWNER is set but OBJECT_STORE_DRIVER is none", prodEnv, map[string]string{"S3_EXPECTED_BUCKET_OWNER": "099989192901"}},
 		{"owner missing in production", "S3_EXPECTED_BUCKET_OWNER is required when OBJECT_STORE_DRIVER=s3 and APP_ENV is production", prodEnv, prodS3(map[string]string{"S3_EXPECTED_BUCKET_OWNER": ""})},
 		{"owner missing in dev", "S3_EXPECTED_BUCKET_OWNER is required when OBJECT_STORE_DRIVER=s3 and APP_ENV is dev", prodEnv, prodS3(map[string]string{"APP_ENV": "dev", "S3_EXPECTED_BUCKET_OWNER": ""})},
@@ -304,18 +314,15 @@ func TestObjectStoreReportsAllProblems(t *testing.T) {
 // TestObjectStoreIndependentOfRepositoryStorage pins that the upload
 // configuration neither depends on nor changes APP_STORAGE_DRIVER.
 func TestObjectStoreIndependentOfRepositoryStorage(t *testing.T) {
-	for _, storage := range []map[string]string{nil, prodPostgres(nil)} {
-		cfg, err := config.Load(testutil.Env(prodEnv, storage, prodS3(nil)))
-		if err != nil {
-			t.Fatal(err)
-		}
-		want := config.StorageMemory
-		if storage != nil {
-			want = config.StoragePostgres
-		}
-		if cfg.Storage.Driver != want || cfg.ObjectStore.Driver != config.ObjectStoreS3 {
-			t.Fatalf("storage %q / object store %q", cfg.Storage.Driver, cfg.ObjectStore.Driver)
-		}
+	// Uploads never change the repository driver.
+	cfg, err := config.Load(testutil.Env(prodEnv, prodS3(nil)))
+	if err != nil || cfg.Storage.Driver != config.StoragePostgres || cfg.ObjectStore.Driver != config.ObjectStoreS3 {
+		t.Fatalf("production: %v", err)
+	}
+	// Local development may combine uploads with the memory driver.
+	cfg, err = config.Load(testutil.Env(localEnv, prodS3(map[string]string{"APP_STORAGE_DRIVER": "memory", "DATABASE_URL": ""})))
+	if err != nil || cfg.Storage.Driver != config.StorageMemory {
+		t.Fatalf("local memory with uploads: %v", err)
 	}
 	// The migrate command ignores upload settings entirely.
 	mc, err := config.LoadMigrationConfig(testutil.Env(map[string]string{
@@ -506,6 +513,18 @@ func TestObjectStoreExpectedBucketOwner(t *testing.T) {
 	for _, id := range []string{"", "12345678901", "1234567890123", "12345678901a", " 123456789012", "123456789012\n"} {
 		if config.ValidAccountID(id) {
 			t.Errorf("ValidAccountID(%q) = true", id)
+		}
+	}
+}
+
+func TestObjectStorePendingUploadCap(t *testing.T) {
+	cfg, err := config.Load(testutil.Env(prodEnv, prodS3(nil)))
+	if err != nil || cfg.ObjectStore.S3.MaxPendingUploads != config.DefaultMaxPendingUploads {
+		t.Fatalf("default: %v %+v", err, cfg)
+	}
+	for _, v := range []string{"1", "1000"} {
+		if _, err := config.Load(testutil.Env(prodEnv, prodS3(map[string]string{"S3_MAX_PENDING_UPLOADS": v}))); err != nil {
+			t.Errorf("%s rejected: %v", v, err)
 		}
 	}
 }

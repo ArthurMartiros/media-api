@@ -45,6 +45,12 @@ func writeKeyFile(t *testing.T) string {
 
 func newApp(t *testing.T, env map[string]string, ov server.Overrides) *app {
 	t.Helper()
+	return newAppLogging(t, env, ov, io.Discard)
+}
+
+// newAppLogging is newApp with the application logs written to logs.
+func newAppLogging(t *testing.T, env map[string]string, ov server.Overrides, logs io.Writer) *app {
+	t.Helper()
 	jwks := testutil.NewJWKSServer(t, &testutil.JWTKey(t).PublicKey)
 	base := map[string]string{
 		"APP_ENV":                        "local",
@@ -65,7 +71,7 @@ func newApp(t *testing.T, env map[string]string, ov server.Overrides) *app {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	application, err := server.Build(ctx, cfg, slog.New(slog.NewTextHandler(io.Discard, nil)), ov)
+	application, err := server.Build(ctx, cfg, slog.New(slog.NewJSONHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug})), ov)
 	if err != nil {
 		t.Fatal(err)
 	}
