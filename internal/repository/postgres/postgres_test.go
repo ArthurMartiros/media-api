@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"errors"
 	"net"
+	"net/url"
+	"os"
 	"reflect"
 	"regexp"
 	"slices"
@@ -1189,5 +1191,258 @@ func TestCleanupDatabaseErrors(t *testing.T) {
 	}
 	if err := pg.RecordUploadURL(ctx, "vid-alice-001", time.Now()); err == nil || errors.Is(err, repository.ErrNotFound) || errors.Is(err, repository.ErrStatusConflict) {
 		t.Errorf("record on a closed database: %v", err)
+	}
+}
+
+// rolesSQLPath is the provisioning script shipped for operators.
+const rolesSQLPath = "../../../deployments/postgres/roles.sql"
+
+// psqlVar matches psql variable interpolations :"name" (identifier) and
+// :'name' (literal).
+var psqlVar = regexp.MustCompile(`:"([a-z_]+)"|:'([a-z_]+)'`)
+
+// applyRolesSQL runs deployments/postgres/roles.sql the way psql would:
+// meta-commands are skipped and :"var" / :'var' are replaced with quoted
+// values, so the test exercises the shipped file itself.
+func applyRolesSQL(t *testing.T, db *sql.DB, vars map[string]string) {
+	t.Helper()
+	raw, err := os.ReadFile(rolesSQLPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var lines []string
+	for _, line := range strings.Split(string(raw), "\n") {
+		if before, _, found := strings.Cut(line, "--"); found {
+			line = before
+		}
+		if strings.HasPrefix(strings.TrimSpace(line), `\`) {
+			continue
+		}
+		lines = append(lines, line)
+	}
+	script := psqlVar.ReplaceAllStringFunc(strings.Join(lines, "\n"), func(m string) string {
+		sub := psqlVar.FindStringSubmatch(m)
+		if name := sub[1]; name != "" {
+			v, ok := vars[name]
+			if !ok {
+				t.Fatalf("roles.sql uses unknown variable %q", name)
+			}
+			return `"` + strings.ReplaceAll(v, `"`, `""`) + `"`
+		}
+		v, ok := vars[sub[2]]
+		if !ok {
+			t.Fatalf("roles.sql uses unknown variable %q", sub[2])
+		}
+		return `'` + strings.ReplaceAll(v, `'`, `''`) + `'`
+	})
+	for _, stmt := range strings.Split(script, ";") {
+		if stmt = strings.TrimSpace(stmt); stmt == "" {
+			continue
+		}
+		if _, err := db.ExecContext(context.Background(), stmt); err != nil {
+			t.Fatalf("roles.sql: %v\n%s", err, stmt)
+		}
+	}
+}
+
+// roleURL returns base with the connection user replaced (test servers use
+// trust authentication, so no password is involved).
+func roleURL(t *testing.T, base, role string) string {
+	t.Helper()
+	u, err := url.Parse(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u.User = url.User(role)
+	return u.String()
+}
+
+func isInsufficientPrivilege(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == "42501"
+}
+
+// TestRuntimeRoleLeastPrivilege provisions the two roles with the shipped
+// roles.sql and checks that the runtime role can do exactly what the API
+// does — every read and write path, through the real adapter — and nothing
+// else: no ownership or declaration changes, no DELETE, no writes to users,
+// grants or schema_migrations, no DDL, no TEMP and no migrations.
+func TestRuntimeRoleLeastPrivilege(t *testing.T) {
+	s := pgtest.New(t)
+	ctx := context.Background()
+	admin := s.DB
+	var dbName string
+	if err := admin.QueryRowContext(ctx, `SELECT current_database()`).Scan(&dbName); err != nil {
+		t.Fatal(err)
+	}
+	suffix := strings.TrimPrefix(s.Name, "t_")
+	migrator, runtime := "mig_"+suffix, "app_"+suffix
+	for _, r := range []string{migrator, runtime} {
+		if _, err := admin.ExecContext(ctx, `CREATE ROLE "`+r+`" LOGIN`); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Cleanup(func() {
+		// Hand everything back to the admin user (pgtest drops the schema
+		// afterwards), remove remaining privileges, then the roles.
+		for _, q := range []string{
+			`REASSIGN OWNED BY "` + migrator + `", "` + runtime + `" TO CURRENT_USER`,
+			`DROP OWNED BY "` + migrator + `", "` + runtime + `"`,
+			`DROP ROLE "` + migrator + `"`, `DROP ROLE "` + runtime + `"`,
+		} {
+			if _, err := admin.ExecContext(context.Background(), q); err != nil {
+				t.Errorf("cleanup %q: %v", q, err)
+			}
+		}
+	})
+	vars := map[string]string{"db": dbName, "schema": s.Name, "migrator": migrator, "runtime": runtime}
+
+	// Bootstrap (documented prerequisite), then migrate and seed as the
+	// migration role, then apply the privileges.
+	if _, err := admin.ExecContext(ctx, `ALTER SCHEMA "`+s.Name+`" OWNER TO "`+migrator+`"`); err != nil {
+		t.Fatal(err)
+	}
+	migDB, err := postgres.OpenDB(postgres.Options{URL: roleURL(t, s.URL, migrator)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = migDB.Close() })
+	if _, err := postgres.Migrate(ctx, migDB); err != nil {
+		t.Fatalf("migrate as the migration role: %v", err)
+	}
+	ds := memory.SampleDataset()
+	if _, err := postgres.Import(ctx, migDB, postgres.Dataset{Users: ds.Users, Media: ds.Media, Grants: ds.Grants}); err != nil {
+		t.Fatalf("seed as the migration role: %v", err)
+	}
+	applyRolesSQL(t, admin, vars)
+	applyRolesSQL(t, admin, vars) // idempotent
+
+	rtURL := roleURL(t, s.URL, runtime)
+	store, err := postgres.Open(ctx, postgres.Options{URL: rtURL})
+	if err != nil {
+		t.Fatalf("open as the runtime role (includes the schema check): %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	rtDB, err := postgres.OpenDB(postgres.Options{URL: rtURL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rtDB.Close() })
+
+	// Every runtime path succeeds and behaves exactly like the memory
+	// adapter: reads, create, every lifecycle transition, source keys.
+	mem, _ := memory.New(memory.SampleDataset())
+	memTrace := repotest.Script(t, mem)
+	rtTrace := repotest.Script(t, store)
+	if len(rtTrace) != len(memTrace) {
+		t.Fatalf("trace lengths differ: %d vs %d", len(rtTrace), len(memTrace))
+	}
+	for i := range memTrace {
+		if !reflect.DeepEqual(memTrace[i], rtTrace[i]) {
+			t.Errorf("as runtime role, step %q differs\n memory:  %+v\n runtime: %+v", memTrace[i].Name, memTrace[i], rtTrace[i])
+		}
+	}
+	// Capped create, renewal, completion and cleanup.
+	created := time.Now().Add(-48 * time.Hour)
+	pend := func(id string) repository.Media {
+		return repository.Media{ID: id, OwnerID: "user-carol", Title: "t", Status: repository.MediaStatusPendingUpload,
+			CreatedAt: created, UploadContentType: "video/mp4", UploadSizeBytes: 10, UploadURLExpiresAt: created.Add(time.Minute)}
+	}
+	for _, id := range []string{"vid-rt-stale", "vid-rt-done"} {
+		if _, err := store.CreatePendingUpload(ctx, pend(id), 5); err != nil {
+			t.Fatalf("CreatePendingUpload as runtime: %v", err)
+		}
+	}
+	if err := store.RecordUploadURL(ctx, "vid-rt-done", time.Now().Add(time.Hour)); err != nil {
+		t.Fatalf("RecordUploadURL as runtime: %v", err)
+	}
+	if _, err := store.TransitionMedia(ctx, repository.MediaTransition{MediaID: "vid-rt-done", From: repository.MediaStatusPendingUpload,
+		To: repository.MediaStatusUploaded, SourceObjectKey: "uploads/vid-rt-done/source.mp4", SourceVersionID: "v1",
+		SourceETag: `"e"`, SourceSizeBytes: 10, SourceContentType: "video/mp4", At: time.Now()}); err != nil {
+		t.Fatalf("complete as runtime: %v", err)
+	}
+	// (The contract script above also leaves stale pending uploads behind.)
+	if ids, err := store.ExpireStalePendingUploads(ctx, time.Now(), 100, time.Now()); err != nil ||
+		!slices.Contains(ids, "vid-rt-stale") || slices.Contains(ids, "vid-rt-done") {
+		t.Fatalf("cleanup as runtime: %v %v", ids, err)
+	}
+	if m, err := store.GetMedia(ctx, "vid-rt-stale"); err != nil || m.FailureReason != repository.FailureReasonUploadExpired {
+		t.Fatalf("expired as runtime: %+v %v", m, err)
+	}
+	if err := store.Ping(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Everything else is denied.
+	denied := map[string]string{
+		"change owner":            `UPDATE media SET owner_id = 'user-bob' WHERE id = 'vid-alice-001'`,
+		"change title":            `UPDATE media SET title = 'x' WHERE id = 'vid-alice-001'`,
+		"change declaration":      `UPDATE media SET upload_size_bytes = 1 WHERE id = 'vid-rt-done'`,
+		"change creation time":    `UPDATE media SET created_at = now() WHERE id = 'vid-alice-001'`,
+		"delete media":            `DELETE FROM media WHERE id = 'vid-alice-001'`,
+		"truncate":                `TRUNCATE media`,
+		"insert user":             `INSERT INTO users (id) VALUES ('intruder')`,
+		"update user":             `UPDATE users SET disabled = false WHERE id = 'user-dave'`,
+		"insert grant":            `INSERT INTO access_grants (user_id, media_id) VALUES ('user-carol', 'vid-alice-001')`,
+		"delete grant":            `DELETE FROM access_grants`,
+		"write schema_migrations": `DELETE FROM schema_migrations`,
+		"create table":            `CREATE TABLE intruder (id int)`,
+		"create table in public":  `CREATE TABLE public.intruder (id int)`,
+		"alter table":             `ALTER TABLE media ADD COLUMN intruder int`,
+		"drop table":              `DROP TABLE access_grants`,
+		"create index":            `CREATE INDEX intruder_idx ON media (title)`,
+		"create temp table":       `CREATE TEMP TABLE intruder (id int)`,
+		"insert unlisted column":  `INSERT INTO media (id, owner_id, title, status, manifest_path, published_at) VALUES ('m-x', 'user-carol', 't', 'ready', 'master.m3u8', now())`,
+	}
+	for name, q := range denied {
+		if _, err := rtDB.ExecContext(ctx, q); !isInsufficientPrivilege(err) {
+			t.Errorf("%s: err = %v, want insufficient_privilege (42501)", name, err)
+		}
+	}
+	// Seeding needs the migration role.
+	if _, err := postgres.Import(ctx, rtDB, postgres.Dataset{Users: []repository.User{{ID: "intruder"}}}); !isInsufficientPrivilege(err) {
+		t.Errorf("seed as runtime: %v", err)
+	}
+	// Applying a migration is refused: hide the latest one from the
+	// bookkeeping (as the admin) and let the runtime role try to apply it.
+	ms, _ := postgres.Migrations()
+	latest := ms[len(ms)-1]
+	if _, err := admin.ExecContext(ctx, `DELETE FROM schema_migrations WHERE version = $1`, latest.Version); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := postgres.Migrate(ctx, rtDB); !isInsufficientPrivilege(err) {
+		t.Errorf("migrate as runtime: %v, want insufficient_privilege", err)
+	}
+	if _, err := admin.ExecContext(ctx, `INSERT INTO schema_migrations (version, name, checksum) VALUES ($1, $2, $3)`,
+		latest.Version, latest.Name, latest.Checksum); err != nil {
+		t.Fatal(err)
+	}
+
+	// Re-running roles.sql removes privileges granted outside it, including
+	// column privileges.
+	for _, q := range []string{
+		`GRANT DELETE ON media TO "` + runtime + `"`,
+		`GRANT UPDATE (owner_id) ON media TO "` + runtime + `"`,
+		`GRANT INSERT ON users TO "` + runtime + `"`,
+		`GRANT CREATE ON SCHEMA "` + s.Name + `" TO "` + runtime + `"`,
+	} {
+		if _, err := admin.ExecContext(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	applyRolesSQL(t, admin, vars)
+	for name, q := range map[string]string{
+		"delete after re-run":       `DELETE FROM media WHERE id = 'vid-alice-001'`,
+		"owner change after re-run": `UPDATE media SET owner_id = 'user-bob' WHERE id = 'vid-alice-001'`,
+		"insert user after re-run":  `INSERT INTO users (id) VALUES ('intruder')`,
+		"create table after re-run": `CREATE TABLE intruder (id int)`,
+	} {
+		if _, err := rtDB.ExecContext(ctx, q); !isInsufficientPrivilege(err) {
+			t.Errorf("%s: err = %v, want insufficient_privilege", name, err)
+		}
+	}
+	// And the runtime role still works afterwards.
+	if _, err := store.GetMedia(ctx, "vid-alice-001"); err != nil {
+		t.Fatalf("runtime read after re-run: %v", err)
 	}
 }

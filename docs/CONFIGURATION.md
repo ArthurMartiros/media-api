@@ -31,6 +31,26 @@ All configuration comes from environment variables, which are validated together
 | `DATABASE_CONN_MAX_IDLE_TIME_SECONDS` | `300` | 10–3600 |
 | `DATABASE_CONNECT_TIMEOUT_SECONDS` | `5` | 1–60. Startup connection and schema check |
 
+### Database roles
+
+Use two PostgreSQL roles, both created by the database administrator (passwords are never part of this repository), and give each workload only its own `DATABASE_URL`:
+
+| Role | Used by | Privileges |
+|---|---|---|
+| Migration role | `media-api migrate up` / `status` / `seed-dev` (Job) | Owns the schema and all tables |
+| Runtime role | The API (Deployment) | `CONNECT`; `USAGE` on the schema; `SELECT` on `users`, `media`, `access_grants`, `schema_migrations`; `INSERT` and `UPDATE` on listed `media` columns only. No `DELETE`, `TRUNCATE`, DDL, temporary tables or writes to users, grants or `schema_migrations` |
+
+[`deployments/postgres/roles.sql`](../deployments/postgres/roles.sql) applies exactly this and is idempotent (it first revokes everything from the runtime role, including column privileges, then grants the set above; it also revokes `CREATE` on the schema and `TEMPORARY` on the database from `PUBLIC`):
+
+1. Create both roles (`CREATE ROLE … LOGIN PASSWORD …`, or IAM/secret-managed equivalents).
+2. Once, before the first migration: `ALTER SCHEMA public OWNER TO <migration role>` (or create the database owned by it).
+3. Run `media-api migrate up` with the migration role's `DATABASE_URL`.
+4. Run, as a superuser (or the RDS master user granted membership in the migration role):
+   `psql "$ADMIN_URL" -v ON_ERROR_STOP=1 -v db=media_api -v schema=public -v migrator=<migration role> -v runtime=<runtime role> -f deployments/postgres/roles.sql`
+5. Repeat steps 3–4 for every release that contains migrations.
+
+The runtime role relies on `EXECUTE` for `pg_advisory_xact_lock(integer, integer)` and `hashtext(text)` (the pending-upload cap), which PostgreSQL grants to `PUBLIC` by default; do not revoke them. Works on PostgreSQL 14 and later. `TestRuntimeRoleLeastPrivilege` runs the shipped script against a test database and checks every runtime path and every denial.
+
 `media-api migrate` reads only `APP_ENV`, `DATABASE_URL` and the `DATABASE_*` settings. See the README section [PostgreSQL storage](../README.md#postgresql-storage).
 
 ## Uploads (object storage)
