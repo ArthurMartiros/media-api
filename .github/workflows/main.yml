@@ -90,3 +90,30 @@ jobs:
           provenance: mode=max
           sbom: true
           cache-from: type=gha
+
+  notify-infra:
+    # Tells the infrastructure repository that this exact commit passed every
+    # check. Runs once per successful main run, never for other branches.
+    name: Notify infrastructure repository
+    needs: checks
+    if: ${{ github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {} # the dispatch uses its own token, not GITHUB_TOKEN
+    steps:
+      - name: Dispatch backend-updated with the commit SHA
+        env:
+          # Read by gh from the environment; never placed on a command line.
+          GH_TOKEN: ${{ secrets.MEDIA_OPS_DISPATCH_TOKEN }}
+          SHA: ${{ github.sha }}
+        run: |
+          if [[ -z "${GH_TOKEN}" ]]; then
+            echo "::error::MEDIA_OPS_DISPATCH_TOKEN is not configured"; exit 1
+          fi
+          jq -n --arg sha "${SHA}" \
+            '{event_type: "backend-updated", client_payload: {sha: $sha}}' |
+            gh api --method POST \
+              -H "Accept: application/vnd.github+json" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              repos/ArthurMartiros/media-ops-platform/dispatches --input -
+          echo "Dispatched backend-updated for ${SHA}"
