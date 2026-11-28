@@ -70,10 +70,20 @@ type AppConfig struct {
 	ShutdownTimeout   time.Duration
 }
 
+// Supported JWT_AUDIENCE_CLAIM values.
+const (
+	JWTAudienceClaimAud      = "aud"
+	JWTAudienceClaimClientID = "client_id"
+)
+
 // JWTConfig holds access-token verification settings.
 type JWTConfig struct {
-	Issuer              string
-	Audience            string
+	Issuer   string
+	Audience string
+	// AudienceClaim is the claim compared with Audience: "aud" (default)
+	// or "client_id" (Amazon Cognito access tokens, which also require
+	// token_use "access").
+	AudienceClaim       string
 	JWKSURL             string
 	JWKSFile            string // local development only
 	AllowedAlgorithms   []string
@@ -140,6 +150,7 @@ func Load(lookup LookupFunc) (*Config, error) {
 
 	cfg.JWT.Issuer = p.str("JWT_ISSUER", "")
 	cfg.JWT.Audience = p.str("JWT_AUDIENCE", "")
+	cfg.JWT.AudienceClaim = p.str("JWT_AUDIENCE_CLAIM", JWTAudienceClaimAud)
 	cfg.JWT.JWKSURL = p.str("JWT_JWKS_URL", "")
 	cfg.JWT.JWKSFile = p.str("JWT_JWKS_FILE", "")
 	cfg.JWT.AllowedAlgorithms = p.list("JWT_ALLOWED_ALGORITHMS")
@@ -230,6 +241,11 @@ func (c *Config) Validate() error {
 	}
 	if c.JWT.Audience == "" {
 		add("JWT_AUDIENCE is required")
+	}
+	switch c.JWT.AudienceClaim {
+	case JWTAudienceClaimAud, JWTAudienceClaimClientID:
+	default:
+		add("JWT_AUDIENCE_CLAIM must be %q or %q", JWTAudienceClaimAud, JWTAudienceClaimClientID)
 	}
 	switch {
 	case c.JWT.JWKSURL != "" && c.JWT.JWKSFile != "":

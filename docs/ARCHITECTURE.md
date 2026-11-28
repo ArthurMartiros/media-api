@@ -85,7 +85,8 @@ sequenceDiagram
     C->>MW: POST /v1/media/{id}/playback-session<br/>Authorization: Bearer JWT
     MW->>MW: request ID · recover · log · headers · CORS · body limit · timeout
     MW->>MW: per-IP rate limit
-    MW->>MW: verify JWT (sig, alg, iss, aud, exp, nbf, kid)
+    MW->>MW: verify JWT (sig, alg, kid, iss, exp, nbf, iat, sub)
+    MW->>MW: audience: aud ∋ JWT_AUDIENCE (default)<br/>or token_use=access and client_id = JWT_AUDIENCE (JWT_AUDIENCE_CLAIM=client_id, Cognito)
     MW->>MW: per-subject rate limit
     MW->>H: principal in context
     H->>H: body must be empty or {}

@@ -32,7 +32,8 @@ sequenceDiagram
     end
     K-->>V: public key (alg must match JWK alg)
     V->>V: verify signature (golang-jwt)
-    V->>V: iss, aud, exp (required), nbf, iat, leeway
+    V->>V: iss, exp (required), nbf, iat, leeway
+    V->>V: aud ∋ JWT_AUDIENCE, or (JWT_AUDIENCE_CLAIM=client_id) token_use=access and client_id = JWT_AUDIENCE
     V->>V: sub non-empty, ≤ 255 chars
     V-->>A: Principal{sub, iss, email, scopes}
     A->>A: context ← principal
@@ -70,7 +71,7 @@ Repository errors fail closed and return `500` without granting access. Listings
 | T1 | Forged or tampered JWT | Signature check via `golang-jwt/v5`; no custom JWT cryptography | `TestVerifyRejectsInvalidTokens` (forged, tampered, stripped) |
 | T2 | Algorithm confusion (`HS256` with public key as secret, `alg=none`) | Algorithm allow-list in the parser; HS*/none rejected in config and constructor; JWK `alg` must match the token | same test: `HS256 confusion`, `alg none` |
 | T3 | Expired, replayed or not-yet-valid token | `exp` required; `nbf`/`iat` checked; ≤ 120 s leeway | `expired`, `not yet valid`, `TestLeewayAndClock` |
-| T4 | Token for another service or IdP | `iss` and `aud` enforced | `wrong issuer`, `wrong audience` |
+| T4 | Token for another service or IdP | `iss` and the audience enforced: `aud` by default; with `JWT_AUDIENCE_CLAIM=client_id` (Amazon Cognito), `client_id` must equal `JWT_AUDIENCE` | `wrong issuer`, `wrong audience`, `TestClientIDModeRejectsInvalidTokens` (`wrong client_id`, `missing client_id`, `client_id only in aud`) |
 | T5 | IdP outage → insecure fallback | Empty key set rejects all tokens; `/readyz` → 503; no bypass | `TestJWKSUnavailableFailsClosed`, `TestReadinessFailsWhenJWKSUnavailable` |
 | T6 | JWKS flooding via random `kid`s | Unknown-kid refresh rate-limited to 1/min with a 2 s max wait; redirects not followed | keyfunc options in `auth/jwks.go` |
 | T7 | Identity spoofing via parameters | Identity only from verified `sub`; query, cookies and `X-User-ID` ignored | `TestAuthenticationMiddleware`, `TestAuthenticate` |
@@ -103,6 +104,7 @@ Repository errors fail closed and return `500` without granting access. Listings
 | T34 | Upload responses or logs exposing internal storage data | Explicit response types (public media fields and a five-field ticket); `Cache-Control: no-store`; static client error messages with stable codes; storage errors are logged by category only and URLs are redacted from internal-error logs | `TestUploadHandlersResponses`, `TestUploadHandlersErrorMapping`, `TestUploadHandlersNeverLogTheURL`, `TestStorageErrorsDoNotLeakIntoLogs` |
 | T35 | Abandoned uploads exhausting the pending-upload cap, or cleanup expiring an upload that is still in use | Each pending upload records the expiry of its latest URL (migration `0004`, raised with `GREATEST` on creation and every renewal, persisted before a URL is returned); a background cleaner on every replica fails uploads only after that expiry plus `S3_PENDING_UPLOAD_GRACE_SECONDS` (default 12 h, at least the URL TTL), in bounded batches with `FOR UPDATE SKIP LOCKED` (concurrent cleaners take disjoint rows and skip rows a completion holds); legacy pending uploads were initialised to migration time + 3600 s, never expired on `created_at` alone | `TestWriterContract` (expire, batches, record URL, concurrent cleaners, completion racing cleanup), `TestExpireSkipsRowsLockedByCompletion`, `TestUpgradeInitialisesLegacyPendingExpiry`, `TestCleanerHonoursRenewedURLs`, `TestRenewalRacingCleanupReturnsNoURL`, `TestCleanerRunLoopAndShutdown` |
 | T36 | Database credential misuse by a compromised API process (reassigning media ownership, deleting data, changing the schema) | Separate migration (owner) and runtime roles; `deployments/postgres/roles.sql` grants the runtime role only `SELECT` and column-level `INSERT`/`UPDATE` on the columns the API writes (never `owner_id`, `title`, `created_at` or a declared upload), no `DELETE`/`TRUNCATE`/DDL/`TEMP`, no writes to users, grants or `schema_migrations`; `CREATE` on the schema is revoked from `PUBLIC` (PostgreSQL 14 grants it by default); the script is idempotent and removes stray privileges | `TestRuntimeRoleLeastPrivilege` (shipped script, all runtime paths through the real adapter, 18 denied statements, migration refused, re-run removes extra privileges) |
+| T37 | Cognito ID token (or another token type) used as an access token | With `JWT_AUDIENCE_CLAIM=client_id`, `token_use` must be exactly `access`; Cognito claims are decoded only in that mode, so the default `aud` mode is unchanged; unsupported `JWT_AUDIENCE_CLAIM` values fail startup | `TestClientIDModeAcceptsCognitoAccessToken`, `TestClientIDModeRejectsInvalidTokens` (`ID token`, `missing/wrong token_use`), `TestAudModeUnchanged`, `TestCognitoAccessTokens`, `TestLoadAudienceClaim` |
 
 ## Security review (performed for this delivery)
 
@@ -130,7 +132,7 @@ Repository errors fail closed and return `500` without granting access. Listings
 - **The upload endpoints have no per-subject request-rate limit.** Only the per-IP limit applies. An in-memory per-subject limiter would not hold across replicas, so none was added. The persistent protection in place is the per-owner pending-upload cap (PostgreSQL). Recommended: a shared limiter (for example Redis or ElastiCache with a token bucket per subject and route) plugged into the router's `UploadLimits` hook, plus AWS WAF rate-based rules on `/v1/media*`. Both need infrastructure that does not exist yet.
 - **Presigned upload URLs are bearer credentials** until they expire and, by design, contain the bucket, region, object key, AWS access key ID, account ID (expected-owner condition) and, with temporary credentials, a session token. They never contain the secret key, are never logged by the API, and are returned only with `Cache-Control: no-store`. Keep `S3_UPLOAD_URL_TTL_SECONDS` short. An owner can keep renewing tickets while the media is pending; each accepted `PUT` creates a new object version, but only the version verified at completion is recorded.
 - Stale-upload cleanup has no audit trail beyond the `failed` status, the `upload_expired` reason and `updated_at`.
-- Access tokens are not checked for `typ` (`at+jwt`, RFC 9068). Audience separation is relied on to keep ID tokens out. Add a `typ` check once the IdP is chosen.
+- Access tokens are not checked for `typ` (`at+jwt`, RFC 9068). In `aud` mode, audience separation is relied on to keep ID tokens out. In `client_id` mode (Cognito, whose tokens have no `typ`), `token_use=access` keeps them out.
 - Media status changes have no audit trail beyond `updated_at`; who changed what is not recorded yet.
 - The S3 enforcement of the expected-owner condition in its presigned (query-string) form is documented SDK behaviour but has not been tested against real S3; verify once uploads are enabled in `dev`.
 - Grants have no audit trail and no management API yet. Rows in PostgreSQL are written by SQL or by the opt-in dev seed. With the memory driver, changes require a restart.

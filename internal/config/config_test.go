@@ -51,8 +51,26 @@ func TestLoadValidProduction(t *testing.T) {
 		!cf.CookieSecure || !cf.CookieHTTPOnly || cf.CookieSameSite != http.SameSiteLaxMode || cf.PrivateKeySource != "file" {
 		t.Fatalf("unexpected cloudfront defaults: %+v", cf)
 	}
-	if len(cfg.App.AllowedOrigins) != 2 || cfg.JWT.AllowedAlgorithms[0] != "RS256" || !cfg.JWT.RequireKID {
+	if len(cfg.App.AllowedOrigins) != 2 || cfg.JWT.AllowedAlgorithms[0] != "RS256" || !cfg.JWT.RequireKID ||
+		cfg.JWT.AudienceClaim != config.JWTAudienceClaimAud {
 		t.Fatalf("unexpected parsing: %+v %+v", cfg.App.AllowedOrigins, cfg.JWT)
+	}
+}
+
+func TestLoadAudienceClaim(t *testing.T) {
+	for value, want := range map[string]string{
+		"":            config.JWTAudienceClaimAud, // empty means the default
+		"aud":         config.JWTAudienceClaimAud,
+		" client_id ": config.JWTAudienceClaimClientID,
+		"client_id":   config.JWTAudienceClaimClientID,
+	} {
+		cfg, err := config.Load(testutil.Env(prodEnv, map[string]string{"JWT_AUDIENCE_CLAIM": value}))
+		if err != nil {
+			t.Fatalf("%q: %v", value, err)
+		}
+		if cfg.JWT.AudienceClaim != want {
+			t.Fatalf("%q: AudienceClaim = %q, want %q", value, cfg.JWT.AudienceClaim, want)
+		}
 	}
 }
 
@@ -129,6 +147,10 @@ func TestLoadRejectsInvalidConfiguration(t *testing.T) {
 		{"none allowed", prodEnv, map[string]string{"JWT_ALLOWED_ALGORITHMS": "RS256,none"}, "none"},
 		{"huge leeway", prodEnv, map[string]string{"JWT_LEEWAY_SECONDS": "3600"}, "JWT_LEEWAY_SECONDS"},
 		{"bad bool", prodEnv, map[string]string{"JWT_REQUIRE_KID": "maybe"}, "JWT_REQUIRE_KID"},
+		{"unsupported audience claim", prodEnv, map[string]string{"JWT_AUDIENCE_CLAIM": "azp"}, "JWT_AUDIENCE_CLAIM"},
+		{"audience claim case", prodEnv, map[string]string{"JWT_AUDIENCE_CLAIM": "CLIENT_ID"}, "JWT_AUDIENCE_CLAIM"},
+		{"audience claim spelling", prodEnv, map[string]string{"JWT_AUDIENCE_CLAIM": "client-id"}, "JWT_AUDIENCE_CLAIM"},
+		{"client_id mode without audience", prodEnv, map[string]string{"JWT_AUDIENCE_CLAIM": "client_id", "JWT_AUDIENCE": ""}, "JWT_AUDIENCE is required"},
 		{"domain with scheme", prodEnv, map[string]string{"CLOUDFRONT_DOMAIN": "https://media.example.com"}, "CLOUDFRONT_DOMAIN"},
 		{"missing key id", prodEnv, map[string]string{"CLOUDFRONT_PUBLIC_KEY_ID": ""}, "CLOUDFRONT_PUBLIC_KEY_ID is required"},
 		{"key group id instead of key id", prodEnv, map[string]string{"CLOUDFRONT_PUBLIC_KEY_ID": "0e7a6b7c-1d2e-4f3a-9b8c-7d6e5f4a3b2c"}, "key group ID"},

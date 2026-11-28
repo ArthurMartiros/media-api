@@ -244,3 +244,144 @@ func TestPrincipalContext(t *testing.T) {
 		t.Fatal("principal round trip failed")
 	}
 }
+
+// cognitoToken signs an Amazon Cognito-shaped token with the trusted test
+// key. Claims set to nil are left out.
+func cognitoToken(t *testing.T, claims map[string]any) string {
+	t.Helper()
+	key := testutil.JWTKey(t)
+	now := time.Now()
+	c := jwt.MapClaims{
+		"iss": testutil.Issuer, "sub": "user-alice", "token_use": "access", "client_id": testutil.Audience,
+		"scope": "media:read", "iat": now.Unix(), "exp": now.Add(10 * time.Minute).Unix(),
+	}
+	for k, v := range claims {
+		if v == nil {
+			delete(c, k)
+		} else {
+			c[k] = v
+		}
+	}
+	tok := jwt.NewWithClaims(jwt.SigningMethodRS256, c)
+	tok.Header["kid"] = devauth.KeyID(&key.PublicKey)
+	s, err := tok.SignedString(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+func clientIDMode(o *auth.Options) { o.AudienceClaim = auth.AudienceClaimClientID }
+
+func TestClientIDModeAcceptsCognitoAccessToken(t *testing.T) {
+	srv := testutil.NewJWKSServer(t, &testutil.JWTKey(t).PublicKey)
+	v := newVerifier(t, remoteKeySet(t, srv), clientIDMode)
+
+	p, err := v.Verify(context.Background(), cognitoToken(t, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Subject != "user-alice" || p.Issuer != testutil.Issuer || len(p.Scopes) != 1 || p.ExpiresAt.IsZero() {
+		t.Fatalf("principal = %+v", p)
+	}
+	// An unrelated aud claim is neither required nor checked in this mode.
+	if _, err := v.Verify(context.Background(), cognitoToken(t, map[string]any{"aud": "something-else"})); err != nil {
+		t.Fatalf("access token with unrelated aud rejected: %v", err)
+	}
+}
+
+func TestClientIDModeRejectsInvalidTokens(t *testing.T) {
+	key := testutil.JWTKey(t)
+	srv := testutil.NewJWKSServer(t, &key.PublicKey)
+	v := newVerifier(t, remoteKeySet(t, srv), clientIDMode)
+	now := time.Now()
+
+	forged, _ := jwt.NewWithClaims(jwt.SigningMethodRS256, jwt.MapClaims{
+		"iss": testutil.Issuer, "sub": "user-alice", "token_use": "access", "client_id": testutil.Audience,
+		"iat": now.Unix(), "exp": now.Add(time.Minute).Unix(),
+	}).SignedString(testutil.AltKey(t))
+
+	cases := map[string]string{
+		// A Cognito ID token: aud carries the client ID, token_use is id.
+		"ID token":                cognitoToken(t, map[string]any{"token_use": "id", "aud": testutil.Audience, "client_id": nil}),
+		"ID token with client_id": cognitoToken(t, map[string]any{"token_use": "id"}),
+		"missing token_use":       cognitoToken(t, map[string]any{"token_use": nil}),
+		"wrong token_use":         cognitoToken(t, map[string]any{"token_use": "refresh"}),
+		"token_use case":          cognitoToken(t, map[string]any{"token_use": "Access"}),
+		"non-string token_use":    cognitoToken(t, map[string]any{"token_use": true}),
+		"missing client_id":       cognitoToken(t, map[string]any{"client_id": nil}),
+		"wrong client_id":         cognitoToken(t, map[string]any{"client_id": "other-client"}),
+		"client_id only in aud":   cognitoToken(t, map[string]any{"client_id": nil, "aud": testutil.Audience}),
+		"non-string client_id":    cognitoToken(t, map[string]any{"client_id": 42}),
+		"wrong issuer":            cognitoToken(t, map[string]any{"iss": "https://evil.example/"}),
+		"expired":                 cognitoToken(t, map[string]any{"iat": now.Add(-time.Hour).Unix(), "exp": now.Add(-30 * time.Minute).Unix()}),
+		"missing exp":             cognitoToken(t, map[string]any{"exp": nil}),
+		"missing sub":             cognitoToken(t, map[string]any{"sub": nil}),
+		"forged signature":        forged,
+		// The ordinary aud-mode token (aud set, no Cognito claims).
+		"aud-mode token": testutil.Token(t, "user-alice"),
+	}
+	for name, tok := range cases {
+		t.Run(name, func(t *testing.T) {
+			p, err := v.Verify(context.Background(), tok)
+			if err == nil {
+				t.Fatalf("token accepted: %+v", p)
+			}
+			if !errors.Is(err, auth.ErrInvalidToken) {
+				t.Fatalf("error %v does not wrap ErrInvalidToken", err)
+			}
+		})
+	}
+
+	// kid checks are unchanged: a missing or unknown kid is rejected.
+	for name, kid := range map[string]any{"missing kid": nil, "unknown kid": "unknown-kid"} {
+		tok := jwt.NewWithClaims(jwt.SigningMethodRS256, jwt.MapClaims{
+			"iss": testutil.Issuer, "sub": "user-alice", "token_use": "access", "client_id": testutil.Audience,
+			"iat": now.Unix(), "exp": now.Add(time.Minute).Unix(),
+		})
+		if kid != nil {
+			tok.Header["kid"] = kid
+		}
+		s, _ := tok.SignedString(key)
+		if _, err := v.Verify(context.Background(), s); err == nil {
+			t.Errorf("%s: token accepted", name)
+		}
+	}
+}
+
+// TestAudModeUnchanged pins the default: aud is enforced, Cognito access
+// tokens (no aud) are rejected, and Cognito claims are ignored, even when
+// they are not strings.
+func TestAudModeUnchanged(t *testing.T) {
+	srv := testutil.NewJWKSServer(t, &testutil.JWTKey(t).PublicKey)
+	for _, claim := range []string{"", auth.AudienceClaimAud} {
+		v := newVerifier(t, remoteKeySet(t, srv), func(o *auth.Options) { o.AudienceClaim = claim })
+		if _, err := v.Verify(context.Background(), testutil.Token(t, "user-alice")); err != nil {
+			t.Fatalf("%q: aud token rejected: %v", claim, err)
+		}
+		if _, err := v.Verify(context.Background(), cognitoToken(t, nil)); err == nil {
+			t.Fatalf("%q: token without aud accepted", claim)
+		}
+		withOddClaims := cognitoToken(t, map[string]any{"aud": testutil.Audience, "token_use": 7, "client_id": false})
+		if _, err := v.Verify(context.Background(), withOddClaims); err != nil {
+			t.Fatalf("%q: Cognito claims affected aud mode: %v", claim, err)
+		}
+		if _, err := v.Verify(context.Background(), cognitoToken(t, map[string]any{"aud": "other-api"})); err == nil {
+			t.Fatalf("%q: wrong aud accepted", claim)
+		}
+	}
+}
+
+func TestNewJWTVerifierRejectsUnsupportedAudienceClaim(t *testing.T) {
+	kf, _ := keyfunc.NewJWKSetJSON([]byte(`{"keys":[]}`))
+	for _, claim := range []string{"azp", "AUD", "Client_ID", "client-id", " aud"} {
+		o := auth.Options{Issuer: "i", Audience: "a", Algorithms: []string{"RS256"}, AudienceClaim: claim}
+		if _, err := auth.NewJWTVerifier(kf, o); err == nil {
+			t.Errorf("audience claim %q accepted", claim)
+		}
+	}
+	// client_id mode still needs an expected client ID.
+	if _, err := auth.NewJWTVerifier(kf, auth.Options{Issuer: "i", Algorithms: []string{"RS256"}, AudienceClaim: auth.AudienceClaimClientID}); err == nil {
+		t.Error("client_id mode without audience accepted")
+	}
+}

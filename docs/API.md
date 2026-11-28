@@ -15,7 +15,7 @@ Authorization: Bearer <JWT access token>
 The token is verified for:
 - an RSA/ECDSA/EdDSA signature against the identity provider's JWKS;
 - an algorithm in `JWT_ALLOWED_ALGORITHMS` (HS* and `none` are never accepted);
-- `iss` equal to `JWT_ISSUER` and `aud` containing `JWT_AUDIENCE`;
+- `iss` equal to `JWT_ISSUER` and `aud` containing `JWT_AUDIENCE`, or, with `JWT_AUDIENCE_CLAIM=client_id` (Amazon Cognito access tokens), `token_use` equal to `access` and `client_id` equal to `JWT_AUDIENCE`;
 - `exp` present and in the future, plus `nbf` and `iat` when present (with `JWT_LEEWAY_SECONDS` leeway);
 - `kid` present in the header (when `JWT_REQUIRE_KID=true`) and a non-empty `sub`.
 

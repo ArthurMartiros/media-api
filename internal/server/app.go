@@ -126,12 +126,13 @@ func Build(ctx context.Context, cfg *config.Config, logger *slog.Logger, ov Over
 		}
 	}
 	verifier, err := auth.NewJWTVerifier(keySet, auth.Options{
-		Issuer:     cfg.JWT.Issuer,
-		Audience:   cfg.JWT.Audience,
-		Algorithms: cfg.JWT.AllowedAlgorithms,
-		Leeway:     cfg.JWT.Leeway,
-		RequireKID: cfg.JWT.RequireKID,
-		Now:        ov.Now,
+		Issuer:        cfg.JWT.Issuer,
+		Audience:      cfg.JWT.Audience,
+		AudienceClaim: cfg.JWT.AudienceClaim,
+		Algorithms:    cfg.JWT.AllowedAlgorithms,
+		Leeway:        cfg.JWT.Leeway,
+		RequireKID:    cfg.JWT.RequireKID,
+		Now:           ov.Now,
 	})
 	if err != nil {
 		return nil, err

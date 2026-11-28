@@ -80,7 +80,8 @@ AWS credentials for S3 come from the standard SDK credential chain, like Secrets
 | Variable | Default | Rules |
 |---|---|---|
 | `JWT_ISSUER` | **required** | Exact `iss` value |
-| `JWT_AUDIENCE` | **required** | Must appear in `aud` |
+| `JWT_AUDIENCE` | **required** | Expected audience: must appear in `aud`, or equal `client_id` when `JWT_AUDIENCE_CLAIM=client_id` |
+| `JWT_AUDIENCE_CLAIM` | `aud` | `aud` or `client_id` (exact, lowercase). `aud`: standard audience check. `client_id`: Amazon Cognito access tokens (see below). Any other value is rejected |
 | `JWT_JWKS_URL` | **required** (unless `JWT_JWKS_FILE`) | `https://` URL. `http://` allowed only in local mode and only for loopback hosts, `*.localhost` or `host.docker.internal` |
 | `JWT_JWKS_FILE` | empty | **Local only.** Static JWKS file; rejected for every other `APP_ENV`. Mutually exclusive with `JWT_JWKS_URL` |
 | `JWT_ALLOWED_ALGORITHMS` | `RS256` | Subset of `RS256 RS384 RS512 PS256 PS384 PS512 ES256 ES384 ES512 EdDSA`. HS* and `none` are rejected |
@@ -89,9 +90,29 @@ AWS credentials for S3 come from the standard SDK credential chain, like Secrets
 | `JWT_REQUIRE_KID` | `true` | Require a `kid` header |
 
 Examples of `JWT_JWKS_URL`:
-- Amazon Cognito: `https://cognito-idp.eu-central-1.amazonaws.com/<user-pool-id>/.well-known/jwks.json` (issuer `https://cognito-idp.eu-central-1.amazonaws.com/<user-pool-id>`; for Cognito access tokens the audience is in `client_id`, not `aud`. Use ID tokens or a resource server that sets `aud`).
+- Amazon Cognito: `https://cognito-idp.eu-central-1.amazonaws.com/<user-pool-id>/.well-known/jwks.json` (issuer `https://cognito-idp.eu-central-1.amazonaws.com/<user-pool-id>`; see "Amazon Cognito access tokens" below).
 - Auth0: `https://<tenant>.auth0.com/.well-known/jwks.json`.
 - Keycloak: `https://<host>/realms/<realm>/protocol/openid-connect/certs`.
+
+### Amazon Cognito access tokens
+
+Cognito access tokens carry no `aud` claim; the app client ID is in `client_id`. Configure:
+
+```bash
+JWT_ISSUER=https://cognito-idp.<region>.amazonaws.com/<user-pool-id>   # no trailing slash
+JWT_JWKS_URL=https://cognito-idp.<region>.amazonaws.com/<user-pool-id>/.well-known/jwks.json
+JWT_AUDIENCE=<app-client-id>
+JWT_AUDIENCE_CLAIM=client_id
+```
+
+In `client_id` mode a token is accepted only if:
+- `token_use` is exactly `access` (ID tokens, `token_use=id`, are rejected, even though their `aud` is the client ID);
+- `client_id` is a string exactly equal to `JWT_AUDIENCE`;
+- signature, algorithm, `kid`, `iss`, `exp` (required), `nbf`/`iat` and `sub` pass the same checks as in `aud` mode.
+
+`aud` is neither required nor checked in this mode. Only one app client is accepted. Cognito access tokens contain no `email`.
+
+**Users must be registered under their Cognito `sub`.** A valid token only authenticates; authorization looks up `users.id` equal to the token's `sub` (for Cognito, the user's UUID, not the username). Until a `users` row with that ID exists, and is not disabled, every authorization decision is denied (`unknown_user`): `GET /v1/me` reports `"registered": false`, `POST /v1/media` returns `403 forbidden`, and media, playback and upload requests are refused. Access grants (`access_grants`) must also use that `sub`.
 
 ## CloudFront
 
