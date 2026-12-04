@@ -138,7 +138,7 @@ Repository errors fail closed and return `500` without granting access. Listings
 - Grants have no audit trail and no management API yet. Rows in PostgreSQL are written by SQL or by the opt-in dev seed. With the memory driver, changes require a restart.
 - Repository errors such as a database outage return a generic `500`, never a grant, while `/readyz` turns 503. Mapping outages to `503` for clients would be a handler change and was deliberately left out of the persistence work.
 - Database roles and privileges are applied by an operator with `deployments/postgres/roles.sql`; the API does not verify its own privileges at startup, and local development and CI still use a single owner or superuser role.
-- Database credentials are static in `DATABASE_URL`. Rotation means updating the secret and rolling pods; `DATABASE_CONN_MAX_LIFETIME_SECONDS` bounds how long old connections live. RDS IAM authentication is not implemented.
+- Database credentials are static in `DATABASE_URL`. Rotation means updating the secret and starting a new ECS deployment; `DATABASE_CONN_MAX_LIFETIME_SECONDS` bounds how long old connections live. RDS IAM authentication is not implemented.
 - Key rotation requires a restart. The provider is called once at startup.
 
 ## Logging policy

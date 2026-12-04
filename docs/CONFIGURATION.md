@@ -51,7 +51,7 @@ Use two PostgreSQL roles, both created by the database administrator (passwords 
 
 The runtime role relies on `EXECUTE` for `pg_advisory_xact_lock(integer, integer)` and `hashtext(text)` (the pending-upload cap), which PostgreSQL grants to `PUBLIC` by default; do not revoke them. Works on PostgreSQL 14 and later. `TestRuntimeRoleLeastPrivilege` runs the shipped script against a test database and checks every runtime path and every denial.
 
-`media-api migrate` reads only `APP_ENV`, `DATABASE_URL` and the `DATABASE_*` settings. See the README section [PostgreSQL storage](../README.md#postgresql-storage).
+`media-api migrate` reads only `APP_ENV`, `DATABASE_URL` and the `DATABASE_*` settings. See the README section [Storage and migrations](../README.md#storage-and-migrations).
 
 ## Uploads (object storage)
 
@@ -164,19 +164,31 @@ CLOUDFRONT_PRIVATE_KEY_PATH=.local/cloudfront-dev-private.pem
 CLOUDFRONT_COOKIE_SECURE=false        # plain-http localhost
 ```
 
-**AWS `dev` (future ECS deployment, default CloudFront domain).**
+**AWS `dev` (deployed on ECS Fargate).** The task definition is managed by Terraform in the [media-ops-platform](https://github.com/ArthurMartiros/media-ops-platform) repository (`infrastructure/terraform/environments/dev/api.tf`), which is the source of truth for these values. It sets:
 
 ```bash
 APP_ENV=dev
-APP_TRUSTED_PROXIES=10.20.0.0/16
-APP_ALLOWED_ORIGINS=https://<player-origin>
-JWT_ISSUER=<issuer>  JWT_AUDIENCE=<audience>  JWT_JWKS_URL=https://<idp>/.well-known/jwks.json
-CLOUDFRONT_DOMAIN=d3afz8xjcbz2in.cloudfront.net
-CLOUDFRONT_PUBLIC_KEY_ID=<public key ID from Terraform output>
-CLOUDFRONT_PRIVATE_KEY_SOURCE=secretsmanager
+APP_PORT=8080
+APP_STORAGE_DRIVER=postgres
 AWS_REGION=eu-central-1
-AWS_SECRET_NAME=<secret name from Terraform output>
+# Cognito access tokens
+JWT_ISSUER=https://cognito-idp.eu-central-1.amazonaws.com/<user-pool-id>
+JWT_JWKS_URL=https://cognito-idp.eu-central-1.amazonaws.com/<user-pool-id>/.well-known/jwks.json
+JWT_AUDIENCE=<Cognito app client ID>
+JWT_AUDIENCE_CLAIM=client_id
+# Signed cookies: the API reads the private key itself, using the task role
+CLOUDFRONT_DOMAIN=<distribution domain, from Terraform>
+CLOUDFRONT_PUBLIC_KEY_ID=<CloudFront public key ID, from Terraform>
+CLOUDFRONT_PRIVATE_KEY_SOURCE=secretsmanager
+AWS_SECRET_NAME=<ARN of the CloudFront private-key secret>
+# Presigned source uploads (task role: <bucket>/uploads/* only)
+OBJECT_STORE_DRIVER=s3
+S3_BUCKET=<media bucket>
+S3_UPLOAD_PREFIX=uploads
+S3_EXPECTED_BUCKET_OWNER=<AWS account ID>
 ```
+
+`DATABASE_URL` is not in the environment list: ECS injects it at task start from the `database_url` key of the runtime role's Secrets Manager secret (task definition `secrets`, read by the execution role). It uses `sslmode=require`. Everything else keeps its default; in particular `APP_TRUSTED_PROXIES`, `APP_ALLOWED_ORIGINS` and `CLOUDFRONT_COOKIE_DOMAIN` are not set (see [AWS_INTEGRATION.md](AWS_INTEGRATION.md#current-limitations-dev)).
 
 With the default CloudFront domain, browsers will not send cookies issued by the API host to CloudFront (see [CLOUDFRONT_SIGNING.md](CLOUDFRONT_SIGNING.md#domain-constraint)). Use curl-based testing or move to custom domains:
 
