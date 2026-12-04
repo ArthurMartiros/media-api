@@ -49,7 +49,7 @@ Requires Go 1.27.4+ (Docker optional). No AWS account is needed for development 
 | Method | Path | Auth | Description |
 |---|---|---|---|
 | GET | `/healthz` | — | Liveness |
-| GET | `/readyz` | — | Readiness (JWKS keys, signing key, repository) |
+| GET | `/readyz` | — | Readiness (JWKS keys loaded, database ping) |
 | GET | `/v1/me` | Bearer | Authenticated identity and whether the user is registered |
 | GET | `/v1/media` | Bearer | Media the caller may view (`page_size`, `page_token`) |
 | GET | `/v1/media/{mediaID}` | Bearer | Media metadata (404 if missing or not authorized) |
@@ -59,6 +59,8 @@ Requires Go 1.27.4+ (Docker optional). No AWS account is needed for development 
 | POST | `/v1/media/{mediaID}/complete` | Bearer | Verify the uploaded object and mark the media `uploaded` (owner only) |
 
 The three upload routes exist only when uploads are enabled (`OBJECT_STORE_DRIVER=s3`). Responses that contain a presigned URL are sent with `Cache-Control: no-store`. Full specification, envelopes and error codes: [docs/API.md](docs/API.md).
+
+`/readyz` returns 503 unless both of its checks pass: JWKS keys are loaded, and a ping reaches the database (it does not validate the schema). If the JWKS can't be fetched at startup, the API still starts without keys and `/readyz` returns 503. The CloudFront signing key is not a readiness check: it is validated at startup, and the API does not start if validation fails. The response's `signing_key` entry therefore always passes.
 
 ## Authentication and authorization
 
